@@ -1,0 +1,11 @@
+[package]
+name = "cs2-analytics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cs2-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

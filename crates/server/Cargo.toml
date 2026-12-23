@@ -1,0 +1,22 @@
+[package]
+name = "cs2-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+bytes = "1.10"
+cs2-analytics = { workspace = true }
+cs2-core = { workspace = true }
+cs2-parser = { workspace = true }
+http-body-util = "0.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br", "cors", "fs", "set-header", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

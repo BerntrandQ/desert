@@ -1,0 +1,612 @@
+//! Shared normalized IR types and API response contracts for CS2 demo analysis.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+// ============================================================================
+// Normalized Parser IR Types (produced by `cs2-parser`, consumed by `cs2-analytics`)
+// ============================================================================
+
+/// Stable team identity across halftime and overtime side switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TeamId {
+    A,
+    B,
+}
+
+impl TeamId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TeamId::A => "A",
+            TeamId::B => "B",
+        }
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            TeamId::A => TeamId::B,
+            TeamId::B => TeamId::A,
+        }
+    }
+}
+
+impl fmt::Display for TeamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// In-game side during a given round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Side {
+    #[serde(rename = "CT")]
+    Ct,
+    #[serde(rename = "T")]
+    T,
+}
+
+impl Side {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Side::Ct => "CT",
+            Side::T => "T",
+        }
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Side::Ct => Side::T,
+            Side::T => Side::Ct,
+        }
+    }
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized competitive round-end reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RoundEndReason {
+    Elimination,
+    BombExploded,
+    BombDefused,
+    TimeRanOut,
+    Unknown,
+}
+
+impl RoundEndReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoundEndReason::Elimination => "Elimination",
+            RoundEndReason::BombExploded => "BombExploded",
+            RoundEndReason::BombDefused => "BombDefused",
+            RoundEndReason::TimeRanOut => "TimeRanOut",
+            RoundEndReason::Unknown => "Unknown",
+        }
+    }
+}
+
+impl fmt::Display for RoundEndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized player roster entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedPlayer {
+    pub steam_id: String,
+    pub name: String,
+    pub team: TeamId,
+}
+
+/// Normalized kill event within a competitive round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedKill {
+    pub tick: i32,
+    /// Seconds elapsed since round freeze-time ended.
+    pub time_seconds: f64,
+    pub attacker_steam_id: Option<String>,
+    pub victim_steam_id: String,
+    pub assister_steam_id: Option<String>,
+    pub attacker_side: Option<Side>,
+    pub victim_side: Side,
+    pub weapon: String,
+    pub headshot: bool,
+    pub assisted_flash: bool,
+    pub penetrated: bool,
+    pub thru_smoke: bool,
+}
+
+/// Normalized enemy damage event within a competitive round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedDamage {
+    pub tick: i32,
+    /// Seconds elapsed since round freeze-time ended.
+    pub time_seconds: f64,
+    pub attacker_steam_id: Option<String>,
+    pub victim_steam_id: String,
+    pub attacker_side: Option<Side>,
+    pub victim_side: Side,
+    /// Effective health damage dealt (capped to the victim's remaining HP).
+    pub dmg_health: i32,
+    pub weapon: String,
+}
+
+/// Normalized flashbang blind event within a competitive round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedFlash {
+    pub tick: i32,
+    /// Seconds elapsed since round freeze-time ended.
+    pub time_seconds: f64,
+    pub attacker_steam_id: String,
+    pub victim_steam_id: String,
+    pub attacker_side: Side,
+    pub victim_side: Side,
+    pub blind_duration: f64,
+}
+
+/// Type of major bomb state transition in a round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BombEventType {
+    Planted,
+    Defused,
+    Exploded,
+}
+
+/// Normalized bomb lifecycle event within a competitive round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedBombEvent {
+    pub tick: i32,
+    /// Seconds elapsed since round freeze-time ended.
+    pub time_seconds: f64,
+    pub event_type: BombEventType,
+    pub player_steam_id: Option<String>,
+    pub site: Option<String>,
+}
+
+/// Normalized competitive round with all combat, flash, bomb, and economy data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedRound {
+    pub round_number: u32,
+    pub ct_team: TeamId,
+    pub t_team: TeamId,
+    pub winner: TeamId,
+    pub winner_side: Side,
+    pub end_reason: RoundEndReason,
+    pub freeze_end_tick: i32,
+    pub end_tick: i32,
+    pub duration_seconds: f64,
+    pub ct_equip_value: u32,
+    pub t_equip_value: u32,
+    pub kills: Vec<ParsedKill>,
+    pub damages: Vec<ParsedDamage>,
+    pub flashes: Vec<ParsedFlash>,
+    pub bomb_events: Vec<ParsedBombEvent>,
+}
+
+/// Complete normalized match extracted from a CS2 Source 2 demo file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedMatch {
+    pub filename: String,
+    pub map_name: String,
+    pub tickrate: f64,
+    pub duration_seconds: f64,
+    pub file_size_bytes: u64,
+    pub parse_time_ms: u64,
+    pub team_a_name: String,
+    pub team_b_name: String,
+    pub team_a_starting_side: Side,
+    pub players: Vec<ParsedPlayer>,
+    pub rounds: Vec<ParsedRound>,
+}
+
+// ============================================================================
+// API Output Types (shared JSON contract with `@analytics` and `@frontend`)
+// ============================================================================
+
+/// Complete analyzed match payload returned by the backend API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchAnalysis {
+    pub match_info: MatchInfo,
+    pub players: Vec<PlayerStats>,
+    pub rounds: Vec<RoundAnalysis>,
+    pub highlights: MatchHighlights,
+}
+
+/// High-level match metadata and team scorelines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchInfo {
+    pub filename: String,
+    pub map_name: String,
+    pub tickrate: f64,
+    pub total_rounds: u32,
+    pub duration_seconds: f64,
+    pub parse_time_ms: u64,
+    pub file_size_bytes: u64,
+    pub is_sample: bool,
+    pub team_a: TeamSummary,
+    pub team_b: TeamSummary,
+}
+
+/// Summary scoreline and starting side for one team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSummary {
+    pub name: String,
+    pub score: u32,
+    pub first_half_score: u32,
+    pub second_half_score: u32,
+    pub starting_side: Side,
+}
+
+/// Per-player aggregated match statistics, HLTV-style rating, and round swing metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerStats {
+    pub steam_id: String,
+    pub name: String,
+    pub team: TeamId,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub flash_assists: u32,
+    pub headshots: u32,
+    pub hs_percent: f64,
+    pub damage: u32,
+    pub adr: f64,
+    pub utility_damage: u32,
+    pub enemies_flashed: u32,
+    pub kast_percent: f64,
+    pub kpr: f64,
+    pub dpr: f64,
+    pub kd_ratio: f64,
+    pub kd_diff: i32,
+    pub rating: f64,
+    pub rating_breakdown: RatingBreakdown,
+    pub round_swing_percent: f64,
+    pub ct_round_swing_percent: f64,
+    pub t_round_swing_percent: f64,
+    pub opening_kills: u32,
+    pub opening_deaths: u32,
+    pub trade_kills: u32,
+    pub traded_deaths: u32,
+    pub multi_kills: MultiKills,
+    pub clutches: Clutches,
+    pub clutch_wins: u32,
+    pub ct_rating: f64,
+    pub t_rating: f64,
+    pub round_swings: Vec<PlayerRoundSwing>,
+}
+
+/// Sub-ratings contributing to a player's composite rating.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RatingBreakdown {
+    pub kills_rating: f64,
+    pub damage_rating: f64,
+    pub survival_rating: f64,
+    pub kast_rating: f64,
+    pub multi_kill_rating: f64,
+    pub round_swing_rating: f64,
+}
+
+/// Multi-kill round counts (2K through 5K / Ace).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiKills {
+    pub k2: u32,
+    pub k3: u32,
+    pub k4: u32,
+    pub k5: u32,
+}
+
+/// 1vX clutch win counts and total clutch attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clutches {
+    pub v1: u32,
+    pub v2: u32,
+    pub v3: u32,
+    pub v4: u32,
+    pub v5: u32,
+    pub attempts: u32,
+}
+
+/// Per-round impact summary for a single player.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerRoundSwing {
+    pub round: u32,
+    pub swing_percent: f64,
+    pub kills: u32,
+    pub died: bool,
+    pub damage: u32,
+    pub side: Side,
+}
+
+/// Per-round win-probability timeline, economy context, and impact events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoundAnalysis {
+    pub round_number: u32,
+    pub winner: TeamId,
+    pub winner_side: Side,
+    pub end_reason: String,
+    pub score_a: u32,
+    pub score_b: u32,
+    pub ct_team: TeamId,
+    pub t_team: TeamId,
+    pub ct_equip_value: u32,
+    pub t_equip_value: u32,
+    pub buy_type_ct: String,
+    pub buy_type_t: String,
+    pub bomb_planted: bool,
+    pub bomb_defused: bool,
+    pub mvp_steam_id: Option<String>,
+    pub mvp_name: Option<String>,
+    pub mvp_swing_percent: f64,
+    pub win_prob_timeline: Vec<WinProbPoint>,
+    pub events: Vec<RoundSwingEvent>,
+}
+
+/// Single point on a round's CT win-probability timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WinProbPoint {
+    pub time_seconds: f64,
+    pub ct_win_prob: f64,
+    pub label: String,
+}
+
+/// A round event annotated with before/after win probability and swing impact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoundSwingEvent {
+    pub time_seconds: f64,
+    pub event_type: String,
+    pub actor_steam_id: Option<String>,
+    pub actor_name: Option<String>,
+    pub actor_side: Option<Side>,
+    pub target_steam_id: Option<String>,
+    pub target_name: Option<String>,
+    pub target_side: Option<Side>,
+    pub weapon: Option<String>,
+    pub headshot: bool,
+    pub is_opening: bool,
+    pub is_trade: bool,
+    pub ct_alive_before: u8,
+    pub t_alive_before: u8,
+    pub ct_win_prob_before: f64,
+    pub ct_win_prob_after: f64,
+    pub actor_swing_percent: f64,
+    pub target_swing_percent: f64,
+}
+
+/// Standout match-level highlights surfaced in the overview UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchHighlights {
+    pub match_mvp: PlayerHighlight,
+    pub highest_swing_player: PlayerHighlight,
+    pub highest_adr_player: PlayerHighlight,
+    pub biggest_swing_round: Option<BiggestSwingRound>,
+}
+
+/// Compact player card data used for match highlight badges.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerHighlight {
+    pub steam_id: String,
+    pub name: String,
+    pub team: TeamId,
+    pub rating: f64,
+    pub round_swing_percent: f64,
+    pub adr: f64,
+}
+
+/// Single-round standout swing highlight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BiggestSwingRound {
+    pub round_number: u32,
+    pub player_name: String,
+    pub steam_id: String,
+    pub swing_percent: f64,
+    pub summary: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_types_serialize_with_exact_camel_case_contract() {
+        let analysis = MatchAnalysis {
+            match_info: MatchInfo {
+                filename: "mirage.dem".into(),
+                map_name: "de_mirage".into(),
+                tickrate: 64.0,
+                total_rounds: 24,
+                duration_seconds: 2150.5,
+                parse_time_ms: 420,
+                file_size_bytes: 120_000_000,
+                is_sample: false,
+                team_a: TeamSummary {
+                    name: "Team A".into(),
+                    score: 13,
+                    first_half_score: 7,
+                    second_half_score: 6,
+                    starting_side: Side::Ct,
+                },
+                team_b: TeamSummary {
+                    name: "Team B".into(),
+                    score: 11,
+                    first_half_score: 5,
+                    second_half_score: 6,
+                    starting_side: Side::T,
+                },
+            },
+            players: vec![PlayerStats {
+                steam_id: "76561198000000001".into(),
+                name: "s1mple".into(),
+                team: TeamId::A,
+                kills: 25,
+                deaths: 14,
+                assists: 4,
+                flash_assists: 2,
+                headshots: 13,
+                hs_percent: 52.0,
+                damage: 2400,
+                adr: 100.0,
+                utility_damage: 180,
+                enemies_flashed: 9,
+                kast_percent: 79.2,
+                kpr: 1.04,
+                dpr: 0.58,
+                kd_ratio: 1.79,
+                kd_diff: 11,
+                rating: 1.42,
+                rating_breakdown: RatingBreakdown {
+                    kills_rating: 1.35,
+                    damage_rating: 1.40,
+                    survival_rating: 1.25,
+                    kast_rating: 1.30,
+                    multi_kill_rating: 1.45,
+                    round_swing_rating: 1.50,
+                },
+                round_swing_percent: 4.8,
+                ct_round_swing_percent: 5.2,
+                t_round_swing_percent: 4.4,
+                opening_kills: 5,
+                opening_deaths: 2,
+                trade_kills: 3,
+                traded_deaths: 2,
+                multi_kills: MultiKills {
+                    k2: 4,
+                    k3: 2,
+                    k4: 0,
+                    k5: 0,
+                },
+                clutches: Clutches {
+                    v1: 1,
+                    v2: 1,
+                    v3: 0,
+                    v4: 0,
+                    v5: 0,
+                    attempts: 3,
+                },
+                clutch_wins: 2,
+                ct_rating: 1.48,
+                t_rating: 1.36,
+                round_swings: vec![PlayerRoundSwing {
+                    round: 1,
+                    swing_percent: 18.5,
+                    kills: 2,
+                    died: false,
+                    damage: 190,
+                    side: Side::Ct,
+                }],
+            }],
+            rounds: vec![RoundAnalysis {
+                round_number: 1,
+                winner: TeamId::A,
+                winner_side: Side::Ct,
+                end_reason: "Elimination".into(),
+                score_a: 1,
+                score_b: 0,
+                ct_team: TeamId::A,
+                t_team: TeamId::B,
+                ct_equip_value: 4300,
+                t_equip_value: 4100,
+                buy_type_ct: "Pistol".into(),
+                buy_type_t: "Pistol".into(),
+                bomb_planted: false,
+                bomb_defused: false,
+                mvp_steam_id: Some("76561198000000001".into()),
+                mvp_name: Some("s1mple".into()),
+                mvp_swing_percent: 18.5,
+                win_prob_timeline: vec![WinProbPoint {
+                    time_seconds: 0.0,
+                    ct_win_prob: 0.5,
+                    label: "Round Start".into(),
+                }],
+                events: vec![RoundSwingEvent {
+                    time_seconds: 12.4,
+                    event_type: "kill".into(),
+                    actor_steam_id: Some("76561198000000001".into()),
+                    actor_name: Some("s1mple".into()),
+                    actor_side: Some(Side::Ct),
+                    target_steam_id: Some("76561198000000002".into()),
+                    target_name: Some("zywoo".into()),
+                    target_side: Some(Side::T),
+                    weapon: Some("usp_silencer".into()),
+                    headshot: true,
+                    is_opening: true,
+                    is_trade: false,
+                    ct_alive_before: 5,
+                    t_alive_before: 5,
+                    ct_win_prob_before: 0.50,
+                    ct_win_prob_after: 0.68,
+                    actor_swing_percent: 18.0,
+                    target_swing_percent: -18.0,
+                }],
+            }],
+            highlights: MatchHighlights {
+                match_mvp: PlayerHighlight {
+                    steam_id: "76561198000000001".into(),
+                    name: "s1mple".into(),
+                    team: TeamId::A,
+                    rating: 1.42,
+                    round_swing_percent: 4.8,
+                    adr: 100.0,
+                },
+                highest_swing_player: PlayerHighlight {
+                    steam_id: "76561198000000001".into(),
+                    name: "s1mple".into(),
+                    team: TeamId::A,
+                    rating: 1.42,
+                    round_swing_percent: 4.8,
+                    adr: 100.0,
+                },
+                highest_adr_player: PlayerHighlight {
+                    steam_id: "76561198000000001".into(),
+                    name: "s1mple".into(),
+                    team: TeamId::A,
+                    rating: 1.42,
+                    round_swing_percent: 4.8,
+                    adr: 100.0,
+                },
+                biggest_swing_round: Some(BiggestSwingRound {
+                    round_number: 1,
+                    player_name: "s1mple".into(),
+                    steam_id: "76561198000000001".into(),
+                    swing_percent: 18.5,
+                    summary: "2K opening pistol hold".into(),
+                }),
+            },
+        };
+
+        let value = serde_json::to_value(&analysis).expect("serialize MatchAnalysis");
+        assert_eq!(value["matchInfo"]["teamA"]["startingSide"], "CT");
+        assert_eq!(value["matchInfo"]["teamB"]["startingSide"], "T");
+        assert_eq!(value["players"][0]["team"], "A");
+        assert_eq!(value["players"][0]["roundSwingPercent"], 4.8);
+        assert_eq!(value["players"][0]["ratingBreakdown"]["roundSwingRating"], 1.5);
+        assert_eq!(value["rounds"][0]["winner"], "A");
+        assert_eq!(value["rounds"][0]["winnerSide"], "CT");
+        assert_eq!(value["rounds"][0]["buyTypeCt"], "Pistol");
+        assert_eq!(value["rounds"][0]["buyTypeT"], "Pistol");
+        assert_eq!(value["rounds"][0]["events"][0]["ctWinProbAfter"], 0.68);
+        assert_eq!(value["highlights"]["matchMvp"]["steamId"], "76561198000000001");
+
+        let roundtrip: MatchAnalysis =
+            serde_json::from_value(value).expect("deserialize MatchAnalysis");
+        assert_eq!(roundtrip, analysis);
+    }
+}

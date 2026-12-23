@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Desert — CS2 Demo Analyzer &amp; Round Swing Telemetry</title>
+  <meta name="description" content="Desert is a fast Counter-Strike 2 (.dem) demo analyzer with round-by-round win probability timelines, HLTV Rating 3.0 breakdowns, Round Swing impact telemetry, and player deep-dive statistics.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d9a05b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='12 3 21 18 3 18'/%3E%3Cline x1='7.5' y1='13' x2='16.5' y2='13'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Compact Top Navigation & Demo Upload Bar -->
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <div class="brand" aria-label="Desert">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="12 3.5 21 19 3 19"></polygon>
+          <line x1="7.2" y1="14" x2="16.8" y2="14" stroke="var(--t)" stroke-width="1.8"></line>
+          <circle cx="12" cy="10.2" r="1.4" fill="var(--t)" stroke="none"></circle>
+        </svg>
+        <span class="brand-title">Desert</span>
+        <span class="brand-sub">CS2 Demo Analyzer</span>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="parse-status-badge" class="parse-badge" aria-live="polite">Loading sample…</span>
+
+        <input id="demo-file-input" class="sr-only" type="file" accept=".dem,application/octet-stream" aria-label="Upload Counter-Strike 2 demo file">
+        <button id="upload-demo-btn" class="btn btn-primary" type="button" title="Select or drop a .dem file anywhere on the page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>Upload .dem</span>
+        </button>
+
+        <button id="load-sample-btn" class="btn" type="button" title="Load built-in sample competitive match">
+          Sample Match
+        </button>
+
+        <button id="theme-toggle-btn" class="btn btn-icon" type="button" aria-label="Switch to light mode" title="Toggle Dark / Light Mode">
+          <svg id="theme-icon-sun" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <line x1="12" y1="2" x2="12" y2="4"></line>
+            <line x1="12" y1="20" x2="12" y2="22"></line>
+            <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+            <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+            <line x1="2" y1="12" x2="4" y2="12"></line>
+            <line x1="20" y1="12" x2="22" y2="12"></line>
+            <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+            <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+          </svg>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Parsing / Upload Progress Indicator -->
+  <div id="loading-bar" class="loading-bar hidden" role="status" aria-live="polite">
+    <div class="loading-bar-inner">
+      <span id="loading-label" class="loading-label mono">Parsing demo…</span>
+      <div class="loading-track" aria-hidden="true">
+        <div class="loading-fill"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dismissible Error Banner -->
+  <div id="error-banner" class="error-banner hidden" role="alert">
+    <div class="error-banner-inner">
+      <div class="error-text">
+        <span class="error-tag">Error</span>
+        <span id="error-message">Unable to analyze demo file.</span>
+      </div>
+      <button id="error-dismiss-btn" class="error-dismiss" type="button" aria-label="Dismiss error">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- Main Telemetry Workspace -->
+  <main id="app-main" class="main-shell" role="main">
+    <!-- 1. Match Banner & 4-Item Inline Highlights Strip -->
+    <section id="match-banner-section" class="panel match-banner" aria-labelledby="match-title">
+      <div class="match-banner-top">
+        <div class="match-headline-block">
+          <h1 id="match-title" class="match-title">
+            <span class="map-name">Loading match…</span>
+          </h1>
+          <div id="team-score-row" class="team-score-row"></div>
+        </div>
+        <div id="match-meta-row" class="match-meta-row"></div>
+      </div>
+
+      <div id="highlights-strip" class="highlights-strip" aria-label="Match highlights"></div>
+    </section>
+
+    <!-- 2. Interactive Scoreboard -->
+    <section id="scoreboard-section" class="panel scoreboard-section" aria-labelledby="scoreboard-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <h2 id="scoreboard-heading" class="panel-title">Scoreboard</h2>
+          <span id="scoreboard-context" class="panel-hint">Click any player for Rating breakdown &amp; round swings</span>
+        </div>
+
+        <div class="scoreboard-controls">
+          <div id="side-filter-group" class="segmented" role="tablist" aria-label="Filter scoreboard by side">
+            <button id="filter-all" class="seg-btn active" type="button" role="tab" aria-selected="true" data-side="ALL">All Sides</button>
+            <button id="filter-ct" class="seg-btn" type="button" role="tab" aria-selected="false" data-side="CT">CT Side</button>
+            <button id="filter-t" class="seg-btn" type="button" role="tab" aria-selected="false" data-side="T">T Side</button>
+          </div>
+
+          <div id="group-mode-toggle" class="segmented" role="group" aria-label="Scoreboard grouping">
+            <button id="group-teams-btn" class="seg-btn active" type="button" data-group="teams">By Team</button>
+            <button id="group-combined-btn" class="seg-btn" type="button" data-group="combined">Combined</button>
+          </div>
+
+          <input id="player-search-input" class="search-input" type="search" placeholder="Filter player…" aria-label="Filter scoreboard by player name">
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table id="scoreboard-table" class="scoreboard-table">
+          <thead id="scoreboard-thead"></thead>
+          <tbody id="scoreboard-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. Round Swing & Win Probability Inspector -->
+    <section id="round-inspector-section" class="panel round-inspector" aria-labelledby="round-inspector-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <h2 id="round-inspector-heading" class="panel-title">Round Swing &amp; Win Probability</h2>
+          <span class="panel-hint">Select any round to inspect timeline shifts and event impact</span>
+        </div>
+
+        <div class="round-nav-controls">
+          <button id="prev-round-btn" class="btn btn-icon" type="button" aria-label="Previous round" title="Previous round">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+          </button>
+          <button id="next-round-btn" class="btn btn-icon" type="button" aria-label="Next round" title="Next round">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="9 18 15 12 9 6"></polyline>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="round-strip-wrap">
+        <div id="round-strip" class="round-strip" role="tablist" aria-label="Match rounds"></div>
+      </div>
+
+      <div id="round-summary-bar" class="round-summary-bar"></div>
+
+      <div class="inspector-grid">
+        <div class="chart-pane">
+          <div class="pane-subhead">
+            <span class="section-label">Win Probability Timeline</span>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-swatch ct"></span>CT Advantage</span>
+              <span class="legend-item"><span class="legend-swatch t"></span>T Advantage</span>
+            </div>
+          </div>
+          <div id="win-prob-chart" class="svg-chart-wrap" aria-label="Round win probability chart"></div>
+        </div>
+
+        <div class="ledger-pane">
+          <div class="pane-subhead">
+            <span class="section-label">Round Swing Event Ledger</span>
+            <span id="ledger-count" class="panel-hint mono">0 events</span>
+          </div>
+          <ol id="event-ledger" class="ledger-list" aria-label="Chronological round events"></ol>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer" role="contentinfo">
+    <div class="footer-inner">
+      <span>Desert — Counter-Strike 2 .dem Parser &amp; Win-Probability Round Swing Analytics</span>
+      <span class="mono">Drag &amp; drop any CS2 .dem file anywhere to analyze</span>
+    </div>
+  </footer>
+
+  <!-- Player Deep-Dive Slide-Over Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+  <aside id="player-drawer" class="player-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-player-name" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-player-id">
+        <div class="drawer-name-row">
+          <h2 id="drawer-player-name" class="drawer-player-name">Player</h2>
+          <span id="drawer-team-badge" class="side-tag">Team A</span>
+          <span id="drawer-rating-pill" class="rating-pill mid">1.00</span>
+          <span id="drawer-swing-badge" class="mono swing-val flat">+0.00%</span>
+        </div>
+        <div id="drawer-splits" class="drawer-splits"></div>
+      </div>
+      <button id="drawer-close-btn" class="btn btn-icon" type="button" aria-label="Close player details">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Window-wide Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay" aria-hidden="true">
+    <div class="drop-box">
+      <p class="drop-box-title">Drop CS2 Demo (.dem)</p>
+      <p class="drop-box-sub">Release to parse rounds, ratings, and win-probability swings locally</p>
+    </div>
+  </div>
+
+  <!-- Shared Interactive Floating Tooltip -->
+  <div id="floating-tooltip" class="floating-tooltip" role="tooltip" aria-hidden="true"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
