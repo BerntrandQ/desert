@@ -1,35 +1,75 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Desert — CS2 Demo Analyzer &amp; Round Swing Telemetry</title>
-  <meta name="description" content="Desert is a fast Counter-Strike 2 (.dem) demo analyzer with round-by-round win probability timelines, HLTV Rating 3.0 breakdowns, Round Swing impact telemetry, and player deep-dive statistics.">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d9a05b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='12 3 21 18 3 18'/%3E%3Cline x1='7.5' y1='13' x2='16.5' y2='13'/%3E%3C/svg%3E">
+  <title>Desert — CS2 Demo Analyzer</title>
+  <meta name="description" content="Desert is a clean, fast Counter-Strike 2 (.dem) demo analyzer with player scoreboards, aim telemetry, round-by-round win probability curves, and Round Swing impact breakdowns.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23c47b27' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='12 3 21 18 3 18'/%3E%3Cline x1='7.5' y1='13' x2='16.5' y2='13'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <!-- Compact Top Navigation & Demo Upload Bar -->
+  <!-- Top Navigation & Upload Bar -->
   <header class="topbar" role="banner">
     <div class="topbar-inner">
       <div class="brand" aria-label="Desert">
-        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polygon points="12 3.5 21 19 3 19"></polygon>
-          <line x1="7.2" y1="14" x2="16.8" y2="14" stroke="var(--t)" stroke-width="1.8"></line>
-          <circle cx="12" cy="10.2" r="1.4" fill="var(--t)" stroke="none"></circle>
-        </svg>
-        <span class="brand-title">Desert</span>
-        <span class="brand-sub">CS2 Demo Analyzer</span>
+        <span class="brand-emblem" aria-hidden="true">
+          <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 3.5 21 19 3 19"></polygon>
+            <line x1="7.2" y1="14.2" x2="16.8" y2="14.2" stroke="var(--t)" stroke-width="1.9"></line>
+            <circle cx="12" cy="10.2" r="1.4" fill="var(--t)" stroke="none"></circle>
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <span class="brand-title">Desert</span>
+          <span class="brand-sub">CS2 Demo Analyzer</span>
+        </div>
       </div>
 
       <div class="topbar-actions">
         <span id="parse-status-badge" class="parse-badge" aria-live="polite">Loading sample…</span>
 
+        <!-- Saved Matches Library Switcher -->
+        <div id="matches-menu-wrap" class="menu-anchor">
+          <button id="matches-menu-btn" class="btn btn-secondary" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="matches-dropdown" title="Browse saved & auto-uploaded matches">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="8" y1="6" x2="21" y2="6"></line>
+              <line x1="8" y1="12" x2="21" y2="12"></line>
+              <line x1="8" y1="18" x2="21" y2="18"></line>
+              <line x1="3" y1="6" x2="3.01" y2="6"></line>
+              <line x1="3" y1="12" x2="3.01" y2="12"></line>
+              <line x1="3" y1="18" x2="3.01" y2="18"></line>
+            </svg>
+            <span>Matches</span>
+            <span id="matches-count-badge" class="btn-count mono hidden">0</span>
+          </button>
+
+          <div id="matches-dropdown" class="matches-dropdown hidden" role="dialog" aria-label="Saved matches">
+            <div class="matches-dropdown-head">
+              <span class="matches-dropdown-title">Match Library</span>
+              <button id="matches-refresh-btn" class="text-action-btn" type="button" title="Refresh match list">Refresh</button>
+            </div>
+            <div id="matches-list" class="matches-list" role="list"></div>
+            <div class="matches-dropdown-foot">
+              <button id="matches-sample-btn" class="matches-foot-btn" type="button">Load built-in sample match</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Auto-Upload Setup Button -->
+        <button id="auto-upload-btn" class="btn btn-secondary" type="button" title="Configure automatic CS2 demo uploading">
+          <span id="auto-watch-dot" class="status-dot hidden" aria-hidden="true"></span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"></path>
+          </svg>
+          <span>Auto-Upload</span>
+        </button>
+
         <input id="demo-file-input" class="sr-only" type="file" accept=".dem,application/octet-stream" aria-label="Upload Counter-Strike 2 demo file">
-        <button id="upload-demo-btn" class="btn btn-primary" type="button" title="Select or drop a .dem file anywhere on the page">
+        <button id="upload-demo-btn" class="btn btn-primary" type="button" title="Select a CS2 .dem file or drop one anywhere on the page">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
             <polyline points="17 8 12 3 7 8"></polyline>
@@ -38,11 +78,11 @@
           <span>Upload .dem</span>
         </button>
 
-        <button id="load-sample-btn" class="btn" type="button" title="Load built-in sample competitive match">
-          Sample Match
+        <button id="load-sample-btn" class="btn btn-secondary btn-sample-top" type="button" title="Load built-in sample competitive match">
+          Sample
         </button>
 
-        <button id="theme-toggle-btn" class="btn btn-icon" type="button" aria-label="Switch to light mode" title="Toggle Dark / Light Mode">
+        <button id="theme-toggle-btn" class="btn btn-icon" type="button" aria-label="Switch to dark mode" title="Switch to Dark Mode">
           <svg id="theme-icon-sun" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"></circle>
             <line x1="12" y1="2" x2="12" y2="4"></line>
@@ -65,7 +105,7 @@
   <!-- Parsing / Upload Progress Indicator -->
   <div id="loading-bar" class="loading-bar hidden" role="status" aria-live="polite">
     <div class="loading-bar-inner">
-      <span id="loading-label" class="loading-label mono">Parsing demo…</span>
+      <span id="loading-label" class="loading-label">Parsing demo…</span>
       <div class="loading-track" aria-hidden="true">
         <div class="loading-fill"></div>
       </div>
@@ -76,7 +116,7 @@
   <div id="error-banner" class="error-banner hidden" role="alert">
     <div class="error-banner-inner">
       <div class="error-text">
-        <span class="error-tag">Error</span>
+        <span class="error-tag">Notice</span>
         <span id="error-message">Unable to analyze demo file.</span>
       </div>
       <button id="error-dismiss-btn" class="error-dismiss" type="button" aria-label="Dismiss error">
@@ -88,36 +128,94 @@
     </div>
   </div>
 
-  <!-- Main Telemetry Workspace -->
+  <!-- Main Workspace -->
   <main id="app-main" class="main-shell" role="main">
-    <!-- 1. Match Banner & 4-Item Inline Highlights Strip -->
+    <!-- Friendly Sample / Upload Invitation Banner (shown when viewing sample match) -->
+    <div id="sample-prompt-bar" class="sample-prompt hidden" role="region" aria-label="Demo upload prompt">
+      <div class="sample-prompt-text">
+        <svg class="sample-prompt-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+          <polyline points="14 2 14 8 20 8"></polyline>
+          <line x1="12" y1="18" x2="12" y2="12"></line>
+          <polyline points="9 15 12 12 15 15"></polyline>
+        </svg>
+        <span>
+          <strong>Viewing a sample match.</strong>
+          Drop any CS2 <code>.dem</code> file anywhere on this page to analyze your own match locally.
+        </span>
+      </div>
+      <div class="sample-prompt-actions">
+        <button id="sample-autoupload-cta" class="btn btn-secondary btn-sm" type="button">Set up Auto-Upload</button>
+        <button id="sample-upload-cta" class="btn btn-soft" type="button">Choose a .dem file</button>
+      </div>
+    </div>
+
+    <!-- 1. Clean Match Header -->
     <section id="match-banner-section" class="panel match-banner" aria-labelledby="match-title">
-      <div class="match-banner-top">
+      <div class="match-banner-inner">
         <div class="match-headline-block">
-          <h1 id="match-title" class="match-title">
-            <span class="map-name">Loading match…</span>
-          </h1>
+          <div class="match-title-row">
+            <h1 id="match-title" class="match-title">
+              <span class="map-name">Loading match…</span>
+            </h1>
+            <span id="match-map-code" class="map-code-tag hidden"></span>
+          </div>
           <div id="team-score-row" class="team-score-row"></div>
         </div>
-        <div id="match-meta-row" class="match-meta-row"></div>
+        <div id="match-meta-row" class="match-meta-row" aria-label="Match metadata"></div>
       </div>
-
-      <div id="highlights-strip" class="highlights-strip" aria-label="Match highlights"></div>
     </section>
 
-    <!-- 2. Interactive Scoreboard -->
-    <section id="scoreboard-section" class="panel scoreboard-section" aria-labelledby="scoreboard-heading">
+    <!-- 2. Primary View Navigation Tabs -->
+    <div class="tabs-bar">
+      <nav id="primary-tabs" class="view-tabs" role="tablist" aria-label="Match analysis views">
+        <button id="tab-scoreboard" class="view-tab active" type="button" role="tab" aria-selected="true" aria-controls="panel-scoreboard" data-tab="scoreboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+            <line x1="9" y1="10" x2="9" y2="20"></line>
+          </svg>
+          <span>Scoreboard</span>
+        </button>
+
+        <button id="tab-aim" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-aim" data-tab="aim">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8"></circle>
+            <circle cx="12" cy="12" r="2"></circle>
+            <line x1="12" y1="2" x2="12" y2="6"></line>
+            <line x1="12" y1="18" x2="12" y2="22"></line>
+            <line x1="2" y1="12" x2="6" y2="12"></line>
+            <line x1="18" y1="12" x2="22" y2="12"></line>
+          </svg>
+          <span>Aim Stats</span>
+        </button>
+
+        <button id="tab-rounds" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-rounds" data-tab="rounds">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="3 17 8 11 13 14 21 6"></polyline>
+            <polyline points="16 6 21 6 21 11"></polyline>
+          </svg>
+          <span>Rounds</span>
+          <span id="tab-rounds-count" class="tab-count mono"></span>
+        </button>
+      </nav>
+
+      <span class="drop-hint-inline">Drop a CS2 <code>.dem</code> file anywhere to analyze</span>
+    </div>
+
+    <!-- TAB PANEL 1: Scoreboard -->
+    <section id="panel-scoreboard" class="panel tab-panel" role="tabpanel" aria-labelledby="tab-scoreboard">
       <div class="panel-header">
         <div class="panel-title-group">
-          <h2 id="scoreboard-heading" class="panel-title">Scoreboard</h2>
-          <span id="scoreboard-context" class="panel-hint">Click any player for Rating breakdown &amp; round swings</span>
+          <h2 id="scoreboard-heading" class="panel-title">Player Scoreboard</h2>
+          <span id="scoreboard-context" class="panel-hint">Click any player for full Rating breakdown &amp; round swings</span>
         </div>
 
-        <div class="scoreboard-controls">
+        <div class="panel-controls">
           <div id="side-filter-group" class="segmented" role="tablist" aria-label="Filter scoreboard by side">
-            <button id="filter-all" class="seg-btn active" type="button" role="tab" aria-selected="true" data-side="ALL">All Sides</button>
-            <button id="filter-ct" class="seg-btn" type="button" role="tab" aria-selected="false" data-side="CT">CT Side</button>
-            <button id="filter-t" class="seg-btn" type="button" role="tab" aria-selected="false" data-side="T">T Side</button>
+            <button id="filter-all" class="seg-btn active" type="button" role="tab" aria-selected="true" data-side="ALL">All</button>
+            <button id="filter-ct" class="seg-btn" type="button" role="tab" aria-selected="false" data-side="CT">CT</button>
+            <button id="filter-t" class="seg-btn" type="button" role="tab" aria-selected="false" data-side="T">T</button>
           </div>
 
           <div id="group-mode-toggle" class="segmented" role="group" aria-label="Scoreboard grouping">
@@ -125,24 +223,75 @@
             <button id="group-combined-btn" class="seg-btn" type="button" data-group="combined">Combined</button>
           </div>
 
-          <input id="player-search-input" class="search-input" type="search" placeholder="Filter player…" aria-label="Filter scoreboard by player name">
+          <div class="search-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="player-search-input" class="search-input" type="search" placeholder="Search player…" aria-label="Filter scoreboard by player name">
+          </div>
         </div>
       </div>
 
       <div class="table-scroll">
-        <table id="scoreboard-table" class="scoreboard-table">
+        <table id="scoreboard-table" class="data-table scoreboard-table">
           <thead id="scoreboard-thead"></thead>
           <tbody id="scoreboard-tbody"></tbody>
         </table>
       </div>
     </section>
 
-    <!-- 3. Round Swing & Win Probability Inspector -->
-    <section id="round-inspector-section" class="panel round-inspector" aria-labelledby="round-inspector-heading">
+    <!-- TAB PANEL 2: Aim Stats -->
+    <section id="panel-aim" class="panel tab-panel hidden" role="tabpanel" aria-labelledby="tab-aim" aria-hidden="true">
       <div class="panel-header">
         <div class="panel-title-group">
-          <h2 id="round-inspector-heading" class="panel-title">Round Swing &amp; Win Probability</h2>
-          <span class="panel-hint">Select any round to inspect timeline shifts and event impact</span>
+          <h2 id="aim-heading" class="panel-title">Aim Telemetry</h2>
+          <span id="aim-context" class="panel-hint">Reaction speed, accuracy, counter-strafing, and hitzone placement</span>
+        </div>
+
+        <div class="panel-controls">
+          <div id="aim-group-toggle" class="segmented" role="group" aria-label="Aim stats grouping">
+            <button id="aim-group-teams-btn" class="seg-btn active" type="button" data-group="teams">By Team</button>
+            <button id="aim-group-combined-btn" class="seg-btn" type="button" data-group="combined">Combined</button>
+          </div>
+
+          <div class="search-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="aim-search-input" class="search-input" type="search" placeholder="Search player…" aria-label="Filter aim stats by player name">
+          </div>
+        </div>
+      </div>
+
+      <!-- Plain-English Hitgroup Legend & Metric Guide -->
+      <div class="aim-legend-bar" aria-label="Hitgroup color legend">
+        <div class="hitgroup-legend">
+          <span class="legend-title">Hit Zones:</span>
+          <span class="hg-key"><span class="hg-dot hg-head"></span>Head</span>
+          <span class="hg-key"><span class="hg-dot hg-chest"></span>Chest</span>
+          <span class="hg-key"><span class="hg-dot hg-stomach"></span>Stomach</span>
+          <span class="hg-key"><span class="hg-dot hg-arms"></span>Arms</span>
+          <span class="hg-key"><span class="hg-dot hg-legs"></span>Legs</span>
+        </div>
+        <span class="aim-guide-note">Hover any column header for plain-English definitions · Lower TTD &amp; TTK is faster</span>
+      </div>
+
+      <div class="table-scroll">
+        <table id="aim-table" class="data-table aim-table">
+          <thead id="aim-thead"></thead>
+          <tbody id="aim-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB PANEL 3: Rounds & Win Probability -->
+    <section id="panel-rounds" class="panel tab-panel hidden" role="tabpanel" aria-labelledby="tab-rounds" aria-hidden="true">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <h2 id="round-inspector-heading" class="panel-title">Rounds &amp; Win Probability</h2>
+          <span class="panel-hint">Pick any round to trace win probability shifts and impactful plays</span>
         </div>
 
         <div class="round-nav-controls">
@@ -190,10 +339,69 @@
 
   <footer class="site-footer" role="contentinfo">
     <div class="footer-inner">
-      <span>Desert — Counter-Strike 2 .dem Parser &amp; Win-Probability Round Swing Analytics</span>
-      <span class="mono">Drag &amp; drop any CS2 .dem file anywhere to analyze</span>
+      <span>Desert — Counter-Strike 2 Demo Analyzer</span>
+      <span>Drop a <code>.dem</code> file anywhere to analyze locally</span>
     </div>
   </footer>
+
+  <!-- Auto-Upload Setup Modal -->
+  <div id="auto-upload-backdrop" class="modal-backdrop" aria-hidden="true"></div>
+  <section id="auto-upload-modal" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="auto-upload-title" aria-hidden="true">
+    <div class="modal-header">
+      <div>
+        <h2 id="auto-upload-title" class="modal-title">Automatic CS2 Demo Uploads</h2>
+        <p class="modal-subtitle">Automatically parse new matches as soon as CS2 finishes saving a replay.</p>
+      </div>
+      <button id="auto-upload-close-btn" class="btn btn-icon" type="button" aria-label="Close auto-upload guide">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <div id="auto-watch-status" class="watch-status-box">
+        <span class="watch-status-title">Checking server watch status…</span>
+      </div>
+
+      <div class="setup-option">
+        <div class="setup-option-head">
+          <span class="setup-step-tag">Option 1</span>
+          <h3 class="setup-option-title">Same PC — built directly into Desert server</h3>
+        </div>
+        <p class="setup-option-desc">
+          Start Desert with <code>AUTO_WATCH=1</code> to automatically find your Steam CS2 <code>replays</code> folder, or point <code>WATCH_DIR</code> at a specific directory:
+        </p>
+        <div class="cmd-block">
+          <code id="cmd-auto-watch" class="cmd-code">AUTO_WATCH=1 cargo run --release -p cs2-server</code>
+          <button class="btn btn-soft copy-cmd-btn" type="button" data-copy-target="cmd-auto-watch">Copy</button>
+        </div>
+        <div class="cmd-block">
+          <code id="cmd-watch-dir" class="cmd-code">WATCH_DIR="/path/to/csgo/replays" cargo run --release -p cs2-server</code>
+          <button class="btn btn-soft copy-cmd-btn" type="button" data-copy-target="cmd-watch-dir">Copy</button>
+        </div>
+      </div>
+
+      <div class="setup-option">
+        <div class="setup-option-head">
+          <span class="setup-step-tag">Option 2</span>
+          <h3 class="setup-option-title">Any PC — lightweight <code>desert-watch</code> uploader</h3>
+        </div>
+        <p class="setup-option-desc">
+          Run the standalone watcher on your gaming PC to send finished demos to this server automatically (deduplicated via SHA-256):
+        </p>
+        <div class="cmd-block">
+          <code id="cmd-desert-watch" class="cmd-code">cargo run --release --bin desert-watch -- --server http://127.0.0.1:3000</code>
+          <button class="btn btn-soft copy-cmd-btn" type="button" data-copy-target="cmd-desert-watch">Copy</button>
+        </div>
+      </div>
+
+      <p class="modal-footnote">
+        New demos wait until CS2 finishes writing to disk before parsing, and appear live in your <strong>Matches</strong> menu automatically.
+      </p>
+    </div>
+  </section>
 
   <!-- Player Deep-Dive Slide-Over Drawer -->
   <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
@@ -222,8 +430,29 @@
   <!-- Window-wide Drag & Drop Overlay -->
   <div id="drop-overlay" class="drop-overlay" aria-hidden="true">
     <div class="drop-box">
-      <p class="drop-box-title">Drop CS2 Demo (.dem)</p>
-      <p class="drop-box-sub">Release to parse rounds, ratings, and win-probability swings locally</p>
+      <div class="drop-box-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="17 8 12 3 7 8"></polyline>
+          <line x1="12" y1="3" x2="12" y2="15"></line>
+        </svg>
+      </div>
+      <p class="drop-box-title">Drop your CS2 demo (.dem)</p>
+      <p class="drop-box-sub">Release to analyze scoreboard, aim telemetry, and round win probability locally</p>
+    </div>
+  </div>
+
+  <!-- Live SSE Notification Toast -->
+  <div id="live-toast" class="live-toast hidden" role="status" aria-live="polite">
+    <div class="live-toast-content">
+      <span id="live-toast-msg" class="live-toast-msg">New match analyzed</span>
+      <button id="live-toast-view-btn" class="btn btn-primary btn-xs" type="button">View</button>
+      <button id="live-toast-dismiss-btn" class="toast-dismiss-btn" type="button" aria-label="Dismiss notification">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
     </div>
   </div>
 

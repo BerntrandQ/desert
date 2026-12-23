@@ -5,8 +5,8 @@
 //! own `.dem` file.
 
 use cs2_core::{
-    BombEventType, ParsedBombEvent, ParsedDamage, ParsedFlash, ParsedKill, ParsedMatch,
-    ParsedPlayer, ParsedRound, RoundEndReason, Side, TeamId,
+    BombEventType, Hitgroup, ParsedBombEvent, ParsedDamage, ParsedFlash, ParsedKill, ParsedMatch,
+    ParsedPlayer, ParsedRound, ParsedShot, ParsedSpottedEvent, RoundEndReason, Side, TeamId,
 };
 
 // Stable SteamID64s for the 10 players.
@@ -24,7 +24,125 @@ const TARIKX: &str = "76561198200000003"; // Rifler / trader
 const ELIX: &str = "76561198200000004"; // Support / planter
 const DUSK: &str = "76561198200000005"; // Anchor / IGL
 
+const ALL_PLAYERS: [&str; 10] = [
+    KESTREL, VEX, MIRA, K0DA, BRAM, SOREN, NYX, TARIKX, ELIX, DUSK,
+];
+
 const TICKRATE: f64 = 64.0;
+
+/// Deterministic aim-profile parameters for realistic role-differentiated telemetry.
+#[derive(Clone, Copy)]
+struct AimProfile {
+    /// Base spotted-to-first-damage latency (ms).
+    base_ttd_ms: f64,
+    /// Target counter-strafe rate in `[0, 100]`.
+    counter_strafe_pct: u32,
+    /// Probability (out of 100) that a non-AWP burst opens on target.
+    first_bullet_hit_pct: u32,
+    /// Typical missed spray/probe shots per non-AWP kill engagement.
+    extra_missed_shots: u32,
+    /// Whether this player primarily AWPs on gun rounds.
+    is_awper: bool,
+}
+
+fn aim_profile(steam_id: &str) -> AimProfile {
+    match steam_id {
+        KESTREL => AimProfile {
+            base_ttd_ms: 472.0,
+            counter_strafe_pct: 90,
+            first_bullet_hit_pct: 66,
+            extra_missed_shots: 4,
+            is_awper: true,
+        },
+        VEX => AimProfile {
+            base_ttd_ms: 494.0,
+            counter_strafe_pct: 86,
+            first_bullet_hit_pct: 62,
+            extra_missed_shots: 6,
+            is_awper: false,
+        },
+        MIRA => AimProfile {
+            base_ttd_ms: 525.0,
+            counter_strafe_pct: 88,
+            first_bullet_hit_pct: 58,
+            extra_missed_shots: 6,
+            is_awper: false,
+        },
+        K0DA => AimProfile {
+            base_ttd_ms: 576.0,
+            counter_strafe_pct: 79,
+            first_bullet_hit_pct: 50,
+            extra_missed_shots: 8,
+            is_awper: false,
+        },
+        BRAM => AimProfile {
+            base_ttd_ms: 598.0,
+            counter_strafe_pct: 81,
+            first_bullet_hit_pct: 52,
+            extra_missed_shots: 7,
+            is_awper: false,
+        },
+        SOREN => AimProfile {
+            base_ttd_ms: 482.0,
+            counter_strafe_pct: 87,
+            first_bullet_hit_pct: 64,
+            extra_missed_shots: 6,
+            is_awper: false,
+        },
+        NYX => AimProfile {
+            base_ttd_ms: 498.0,
+            counter_strafe_pct: 89,
+            first_bullet_hit_pct: 64,
+            extra_missed_shots: 4,
+            is_awper: true,
+        },
+        TARIKX => AimProfile {
+            base_ttd_ms: 538.0,
+            counter_strafe_pct: 83,
+            first_bullet_hit_pct: 56,
+            extra_missed_shots: 7,
+            is_awper: false,
+        },
+        ELIX => AimProfile {
+            base_ttd_ms: 588.0,
+            counter_strafe_pct: 77,
+            first_bullet_hit_pct: 48,
+            extra_missed_shots: 8,
+            is_awper: false,
+        },
+        _ => AimProfile {
+            base_ttd_ms: 612.0,
+            counter_strafe_pct: 80,
+            first_bullet_hit_pct: 50,
+            extra_missed_shots: 8,
+            is_awper: false,
+        },
+    }
+}
+
+/// Deterministic pseudo-random u32 mixer for reproducible sample telemetry.
+#[inline]
+fn det_hash(round: u32, salt: u32, steam_id: &str) -> u32 {
+    let mut h: u32 = round
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(salt.wrapping_mul(0x85EB_CA77));
+    for b in steam_id.as_bytes() {
+        h = h.wrapping_mul(0x0100_0193) ^ u32::from(*b);
+    }
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^ (h >> 15)
+}
+
+fn weapon_fire_interval_ticks(weapon: &str) -> i32 {
+    match weapon {
+        "awp" => 96,
+        "deagle" => 16,
+        "usp_silencer" | "glock" | "p250" | "fiveseven" => 11,
+        "mp9" | "mac10" => 5,
+        _ => 6, // AK-47 / M4A4 / M4A1-S / FAMAS / Galil (~600-666 RPM)
+    }
+}
 
 struct RoundBuilder {
     round_number: u32,
@@ -39,8 +157,11 @@ struct RoundBuilder {
     t_equip_value: u32,
     kills: Vec<ParsedKill>,
     damages: Vec<ParsedDamage>,
+    shots: Vec<ParsedShot>,
+    spotted_events: Vec<ParsedSpottedEvent>,
     flashes: Vec<ParsedFlash>,
     bomb_events: Vec<ParsedBombEvent>,
+    duel_seq: u32,
 }
 
 impl RoundBuilder {
@@ -71,10 +192,13 @@ impl RoundBuilder {
             duration_seconds,
             ct_equip_value,
             t_equip_value,
-            kills: Vec::new(),
-            damages: Vec::new(),
-            flashes: Vec::new(),
-            bomb_events: Vec::new(),
+            kills: Vec::with_capacity(10),
+            damages: Vec::with_capacity(32),
+            shots: Vec::with_capacity(128),
+            spotted_events: Vec::with_capacity(20),
+            flashes: Vec::with_capacity(4),
+            bomb_events: Vec::with_capacity(3),
+            duel_seq: 0,
         }
     }
 
@@ -95,7 +219,63 @@ impl RoundBuilder {
         self.freeze_end_tick + (time_seconds * TICKRATE).round() as i32
     }
 
-    /// Adds a kill along with realistic corresponding damage (plus optional assist chip damage).
+    fn time_at(&self, tick: i32) -> f64 {
+        f64::from(tick.saturating_sub(self.freeze_end_tick).max(0)) / TICKRATE
+    }
+
+    fn push_shot(&mut self, tick: i32, shooter: &str, weapon: &str, salt: u32) {
+        let profile = aim_profile(shooter);
+        let roll = det_hash(self.round_number, salt, shooter) % 100;
+        let is_smg_or_pistol_run = matches!(weapon, "mp9" | "mac10" | "glock");
+        let cs_threshold = if is_smg_or_pistol_run {
+            profile.counter_strafe_pct.saturating_sub(14)
+        } else {
+            profile.counter_strafe_pct
+        };
+        let (velocity_2d, on_ground) = if roll < cs_threshold {
+            // Clean counter-strafe: 4..48 u/s on ground.
+            let v = 4.0 + f32::from((roll % 45) as u16);
+            (Some(v), Some(true))
+        } else if roll < 97 {
+            // Moving shot while peeking or wide-swinging: 105..205 u/s.
+            let v = 105.0 + f32::from(((roll * 7) % 100) as u16);
+            (Some(v), Some(true))
+        } else {
+            // Occasional jump/fall shot.
+            (Some(140.0), Some(false))
+        };
+
+        self.shots.push(ParsedShot {
+            tick,
+            time_seconds: self.time_at(tick),
+            player_steam_id: shooter.to_string(),
+            player_side: self.side_of(shooter),
+            weapon: weapon.to_string(),
+            velocity_2d,
+            on_ground,
+        });
+    }
+
+    fn push_spotted(&mut self, first_hit_tick: i32, spotter: &str, spotted: &str, salt: u32) {
+        let profile = aim_profile(spotter);
+        let h = det_hash(self.round_number, salt.wrapping_add(17), spotter);
+        // Deterministic ±65ms spread around player's base TTD.
+        let jitter_ms = (h % 131) as f64 - 65.0;
+        let ttd_ms = (profile.base_ttd_ms + jitter_ms).clamp(320.0, 760.0);
+        let ttd_ticks = ((ttd_ms / 1000.0) * TICKRATE).round() as i32;
+        let spot_tick = first_hit_tick
+            .saturating_sub(ttd_ticks)
+            .max(self.freeze_end_tick);
+        self.spotted_events.push(ParsedSpottedEvent {
+            tick: spot_tick,
+            time_seconds: self.time_at(spot_tick),
+            spotter_steam_id: spotter.to_string(),
+            spotted_steam_id: spotted.to_string(),
+        });
+    }
+
+    /// Adds a kill along with realistic multi-hit damages (with hitgroups),
+    /// matching weapon shots (with velocities), and enemy spotting rising edges.
     #[allow(clippy::too_many_arguments)]
     fn kill(
         &mut self,
@@ -107,41 +287,59 @@ impl RoundBuilder {
         assister: Option<&str>,
         assisted_flash: bool,
     ) -> &mut Self {
+        self.duel_seq += 1;
+        let duel = self.duel_seq;
         let att_side = self.side_of(attacker);
         let vic_side = self.side_of(victim);
-        let tick = self.tick_at(time);
+        let kill_tick = self.tick_at(time);
+        let cadence = weapon_fire_interval_ticks(weapon);
+        let profile = aim_profile(attacker);
+        let h = det_hash(self.round_number, duel * 31, attacker);
 
-        // If an assister helped via damage (non-flash), record realistic chip damage.
-        if let Some(aid) = assister {
+        let killer_total_dmg = if let Some(aid) = assister {
             if !assisted_flash {
-                self.damages.push(ParsedDamage {
-                    tick: tick - 24,
-                    time_seconds: (time - 0.38).max(0.1),
-                    attacker_steam_id: Some(aid.to_string()),
-                    victim_steam_id: victim.to_string(),
-                    attacker_side: Some(att_side),
-                    victim_side: vic_side,
-                    dmg_health: 42,
-                    weapon: if att_side == Side::Ct {
-                        "m4a1_silencer".to_string()
-                    } else {
-                        "ak47".to_string()
-                    },
-                });
-                self.damages.push(ParsedDamage {
-                    tick,
-                    time_seconds: time,
-                    attacker_steam_id: Some(attacker.to_string()),
-                    victim_steam_id: victim.to_string(),
-                    attacker_side: Some(att_side),
-                    victim_side: vic_side,
-                    dmg_health: 58,
-                    weapon: weapon.to_string(),
-                });
+                // Damage assist: 2 realistic rifle hits totaling 42 HP before the kill.
+                let assist_weapon = if att_side == Side::Ct {
+                    "m4a1_silencer"
+                } else {
+                    "ak47"
+                };
+                let t1 = (kill_tick - 34).max(self.freeze_end_tick + 8);
+                let t2 = (kill_tick - 26).max(t1 + 6);
+                let hg1 = if h.is_multiple_of(3) {
+                    Hitgroup::Stomach
+                } else {
+                    Hitgroup::Chest
+                };
+                let hg2 = if h.is_multiple_of(4) {
+                    Hitgroup::LeftArm
+                } else {
+                    Hitgroup::Chest
+                };
+                self.push_spotted(t1, aid, victim, duel * 97 + 1);
+                self.push_shot(t1, aid, assist_weapon, duel * 97 + 2);
+                self.push_shot(t2, aid, assist_weapon, duel * 97 + 3);
+                // 2 missed follow-up shots by the assister.
+                self.push_shot(t2 + 6, aid, assist_weapon, duel * 97 + 4);
+                self.push_shot(t2 + 12, aid, assist_weapon, duel * 97 + 5);
+                for &(t, d, hg) in &[(t1, 22, hg1), (t2, 20, hg2)] {
+                    self.damages.push(ParsedDamage {
+                        tick: t,
+                        time_seconds: self.time_at(t),
+                        attacker_steam_id: Some(aid.to_string()),
+                        victim_steam_id: victim.to_string(),
+                        attacker_side: Some(att_side),
+                        victim_side: vic_side,
+                        dmg_health: d,
+                        weapon: assist_weapon.to_string(),
+                        hitgroup: hg,
+                    });
+                }
+                58
             } else {
                 // Flash assist: attacker dealt full lethal damage, assister blinded victim.
                 self.flashes.push(ParsedFlash {
-                    tick: tick - 45,
+                    tick: (kill_tick - 45).max(self.freeze_end_tick),
                     time_seconds: (time - 0.7).max(0.1),
                     attacker_steam_id: aid.to_string(),
                     victim_steam_id: victim.to_string(),
@@ -149,32 +347,152 @@ impl RoundBuilder {
                     victim_side: vic_side,
                     blind_duration: 2.35,
                 });
-                self.damages.push(ParsedDamage {
-                    tick,
-                    time_seconds: time,
-                    attacker_steam_id: Some(attacker.to_string()),
-                    victim_steam_id: victim.to_string(),
-                    attacker_side: Some(att_side),
-                    victim_side: vic_side,
-                    dmg_health: 100,
-                    weapon: weapon.to_string(),
-                });
+                100
             }
         } else {
+            100
+        };
+
+        // Construct realistic hit breakdown summing to `killer_total_dmg` ending at `kill_tick`.
+        let hits: Vec<(i32, i32, Hitgroup)> = if weapon == "awp" {
+            let hg = if headshot {
+                Hitgroup::Head
+            } else if h.is_multiple_of(5) {
+                Hitgroup::Stomach
+            } else {
+                Hitgroup::Chest
+            };
+            vec![(kill_tick, killer_total_dmg, hg)]
+        } else if headshot {
+            // Mix of crisp 1-taps (~45%) and 2–3 bullet head-finish bursts (~55%).
+            if h % 100 < 45 {
+                vec![(kill_tick, killer_total_dmg, Hitgroup::Head)]
+            } else if h % 100 < 80 {
+                let tag = (killer_total_dmg / 3).max(16);
+                let finish = killer_total_dmg - tag;
+                let prev_hg = match (h >> 3) % 3 {
+                    0 => Hitgroup::Chest,
+                    1 => Hitgroup::Stomach,
+                    _ => Hitgroup::RightArm,
+                };
+                vec![
+                    (kill_tick - cadence * 2, tag, prev_hg),
+                    (kill_tick, finish, Hitgroup::Head),
+                ]
+            } else {
+                let d1 = (killer_total_dmg / 4).max(14);
+                let d2 = (killer_total_dmg / 4).max(14);
+                let finish = killer_total_dmg - d1 - d2;
+                vec![
+                    (kill_tick - cadence * 4, d1, Hitgroup::Chest),
+                    (kill_tick - cadence * 2, d2, Hitgroup::Stomach),
+                    (kill_tick, finish, Hitgroup::Head),
+                ]
+            }
+        } else if killer_total_dmg <= 60 {
+            // Assisted non-HS kill: 2–3 body hits.
+            let d1 = 27;
+            let d2 = killer_total_dmg - d1;
+            let hg1 = match h % 4 {
+                0 => Hitgroup::Chest,
+                1 => Hitgroup::Stomach,
+                2 => Hitgroup::LeftArm,
+                _ => Hitgroup::RightLeg,
+            };
+            let hg2 = if (h >> 2).is_multiple_of(3) {
+                Hitgroup::Stomach
+            } else {
+                Hitgroup::Chest
+            };
+            vec![
+                (kill_tick - cadence * 2, d1, hg1),
+                (kill_tick, d2, hg2),
+            ]
+        } else {
+            // Full-HP non-HS kill: 3–4 bullet spray over ~220–420ms.
+            let body_hgs = [
+                Hitgroup::Chest,
+                Hitgroup::Stomach,
+                Hitgroup::Chest,
+                Hitgroup::LeftArm,
+                Hitgroup::RightArm,
+                Hitgroup::LeftLeg,
+                Hitgroup::RightLeg,
+            ];
+            let hg1 = body_hgs[(h as usize) % body_hgs.len()];
+            let hg2 = body_hgs[((h >> 3) as usize) % 4];
+            let hg3 = body_hgs[((h >> 5) as usize) % 3];
+            let hg4 = if (h >> 7).is_multiple_of(3) {
+                Hitgroup::Stomach
+            } else {
+                Hitgroup::Chest
+            };
+            if h.is_multiple_of(2) {
+                vec![
+                    (kill_tick - cadence * 5, 25, hg1),
+                    (kill_tick - cadence * 3, 25, hg2),
+                    (kill_tick - cadence, 25, hg3),
+                    (kill_tick, 25, hg4),
+                ]
+            } else {
+                vec![
+                    (kill_tick - cadence * 4, 32, hg1),
+                    (kill_tick - cadence * 2, 34, hg2),
+                    (kill_tick, 34, hg4),
+                ]
+            }
+        };
+
+        let first_hit_tick = hits[0].0.max(self.freeze_end_tick + 4);
+        self.push_spotted(first_hit_tick, attacker, victim, duel * 53);
+
+        // If this burst did NOT connect on bullet #1, emit 1 leading missed shot
+        // one fire-interval before `first_hit_tick`.
+        let opening_missed = (h % 100) >= profile.first_bullet_hit_pct;
+        if opening_missed && weapon != "awp" {
+            let lead_tick = (first_hit_tick - cadence).max(self.freeze_end_tick + 1);
+            self.push_shot(lead_tick, attacker, weapon, duel * 71 + 1);
+        }
+
+        for (i, &(raw_t, dmg_val, hg)) in hits.iter().enumerate() {
+            let t = raw_t.max(self.freeze_end_tick + 2);
+            self.push_shot(t, attacker, weapon, duel * 71 + 10 + i as u32);
             self.damages.push(ParsedDamage {
-                tick,
-                time_seconds: time,
+                tick: t,
+                time_seconds: self.time_at(t),
                 attacker_steam_id: Some(attacker.to_string()),
                 victim_steam_id: victim.to_string(),
                 attacker_side: Some(att_side),
                 victim_side: vic_side,
-                dmg_health: 100,
+                dmg_health: dmg_val,
                 weapon: weapon.to_string(),
+                hitgroup: hg,
             });
         }
 
+        // Emit realistic missed bullets inside/after the spray (and occasional missed
+        // prior AWP flick) so shot accuracy and damage-per-shot mirror real CS2 matches.
+        if weapon == "awp" {
+            if h % 100 < 50 {
+                let prior_tick = (kill_tick - 180).max(self.freeze_end_tick + 12);
+                self.push_shot(prior_tick, attacker, weapon, duel * 71 + 40);
+            }
+        } else {
+            let extra = profile.extra_missed_shots + (h % 3);
+            let mut offset = 1i32;
+            let mut placed = 0u32;
+            while placed < extra && offset < 20 {
+                let miss_tick = first_hit_tick + offset * cadence;
+                offset += 1;
+                if !hits.iter().any(|&(ht, _, _)| (ht - miss_tick).abs() <= 1) {
+                    self.push_shot(miss_tick, attacker, weapon, duel * 71 + 50 + placed);
+                    placed += 1;
+                }
+            }
+        }
+
         self.kills.push(ParsedKill {
-            tick,
+            tick: kill_tick,
             time_seconds: time,
             attacker_steam_id: Some(attacker.to_string()),
             victim_steam_id: victim.to_string(),
@@ -207,6 +525,7 @@ impl RoundBuilder {
             victim_side: self.side_of(victim),
             dmg_health: dmg,
             weapon: weapon.to_string(),
+            hitgroup: Hitgroup::Generic,
         });
         self
     }
@@ -257,8 +576,64 @@ impl RoundBuilder {
         self
     }
 
-    fn build(self) -> ParsedRound {
+    fn build(mut self) -> ParsedRound {
         let end_tick = self.tick_at(self.duration_seconds);
+
+        // Emit realistic missed return-fire / suppressive bursts in ~45% of rounds
+        // so players who lost duels or spammed smokes have lifelike shot totals.
+        for (p_idx, &pid) in ALL_PLAYERS.iter().enumerate() {
+            let profile = aim_profile(pid);
+            let h = det_hash(self.round_number, 500 + p_idx as u32, pid);
+            if h % 100 >= 45 {
+                continue;
+            }
+            let side = self.side_of(pid);
+            let weapon = if self.round_number == 1 || self.round_number == 13 {
+                if side == Side::Ct {
+                    "usp_silencer"
+                } else {
+                    "glock"
+                }
+            } else if profile.is_awper
+                && ((side == Side::Ct && self.ct_equip_value >= 18_500)
+                    || (side == Side::T && self.t_equip_value >= 18_500))
+            {
+                "awp"
+            } else if side == Side::Ct {
+                "m4a1_silencer"
+            } else {
+                "ak47"
+            };
+
+            let death_tick = self
+                .kills
+                .iter()
+                .find(|k| k.victim_steam_id == pid)
+                .map(|k| k.tick);
+            let limit_tick = death_tick.unwrap_or(end_tick);
+            let cadence = weapon_fire_interval_ticks(weapon);
+
+            let burst_shots = if weapon == "awp" {
+                1
+            } else {
+                4 + (h % 4)
+            };
+            let start_t = (self.freeze_end_tick + 768 + ((h % 700) as i32))
+                .min(limit_tick.saturating_sub(cadence * (burst_shots as i32 + 1)));
+            if start_t > self.freeze_end_tick + 32 && start_t < limit_tick {
+                for s in 0..burst_shots {
+                    let t = start_t + (s as i32) * cadence;
+                    if t < limit_tick {
+                        self.push_shot(t, pid, weapon, 800 + p_idx as u32 * 13 + s);
+                    }
+                }
+            }
+        }
+
+        self.shots.sort_by_key(|s| s.tick);
+        self.damages.sort_by_key(|d| d.tick);
+        self.spotted_events.sort_by_key(|e| e.tick);
+
         ParsedRound {
             round_number: self.round_number,
             ct_team: self.ct_team,
@@ -273,6 +648,8 @@ impl RoundBuilder {
             t_equip_value: self.t_equip_value,
             kills: self.kills,
             damages: self.damages,
+            shots: self.shots,
+            spotted_events: self.spotted_events,
             flashes: self.flashes,
             bomb_events: self.bomb_events,
         }

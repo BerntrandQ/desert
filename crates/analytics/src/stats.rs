@@ -1,15 +1,16 @@
 //! Core CS2 match analytics and Round Swing simulation engine.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use cs2_core::{
-    BiggestSwingRound, BombEventType, Clutches, MatchAnalysis, MatchHighlights, MatchInfo,
-    MultiKills, ParsedBombEvent, ParsedKill, ParsedMatch, ParsedRound, PlayerHighlight,
-    PlayerRoundSwing, PlayerStats, RoundAnalysis, RoundEndReason, RoundSwingEvent, Side, TeamId,
-    TeamSummary, WinProbPoint,
+    BombEventType, Clutches, MatchAnalysis, MatchInfo, MultiKills, ParsedBombEvent, ParsedDamage,
+    ParsedKill, ParsedMatch, ParsedRound, PlayerRoundSwing, PlayerStats, RoundAnalysis,
+    RoundEndReason, RoundSwingEvent, Side, TeamId, TeamSummary, WinProbPoint,
 };
 
+pub use crate::aim::is_utility_weapon;
+use crate::aim::{compute_aim_stats, PlayerRef};
 use crate::rating::{compute_rating, round2, round4, MultiKillsRef, RatingInput};
 use crate::win_prob::{classify_buy_type, compute_econ_diff_ratio, ct_win_prob};
 
@@ -34,7 +35,7 @@ struct SideAccum {
     swing_sum: f64,
 }
 
-/// Full per-player match accumulator.
+/// Full per-player match accumulator stored densely in a `Vec<PlayerAccum>`.
 #[derive(Debug, Clone)]
 struct PlayerAccum {
     steam_id: String,
@@ -63,7 +64,7 @@ struct PlayerAccum {
 }
 
 impl PlayerAccum {
-    fn new(steam_id: String, name: String, team: TeamId) -> Self {
+    fn new(steam_id: String, name: String, team: TeamId, round_capacity: usize) -> Self {
         Self {
             steam_id,
             name,
@@ -87,10 +88,11 @@ impl PlayerAccum {
             swing_sum: 0.0,
             ct: SideAccum::default(),
             t: SideAccum::default(),
-            round_swings: Vec::new(),
+            round_swings: Vec::with_capacity(round_capacity),
         }
     }
 
+    #[inline]
     fn side_mut(&mut self, side: Side) -> &mut SideAccum {
         match side {
             Side::Ct => &mut self.ct,
@@ -99,19 +101,52 @@ impl PlayerAccum {
     }
 }
 
-/// Per-player temporary state within a single round.
-#[derive(Debug, Default, Clone)]
+/// Per-player temporary state within a single round (indexed by `player_idx`).
+#[derive(Debug, Default, Clone, Copy)]
 struct RoundPlayerState {
     kills: u32,
     died: bool,
+    died_in_round: bool,
     had_assist: bool,
     was_traded: bool,
     damage: u32,
     swing: f64,
-    got_opening: bool,
-    planted_bomb: bool,
-    defused_bomb: bool,
-    clutch_won_vs: Option<u8>,
+}
+
+/// Reusable scratch buffers across rounds to eliminate per-round heap churn.
+struct RoundScratch {
+    alive_side: Vec<Option<Side>>,
+    round_state: Vec<RoundPlayerState>,
+    victim_hp: Vec<i32>,
+    recent_deaths: Vec<RecentDeath>,
+}
+
+impl RoundScratch {
+    fn new(n_players: usize) -> Self {
+        Self {
+            alive_side: vec![None; n_players],
+            round_state: vec![RoundPlayerState::default(); n_players],
+            victim_hp: vec![100; n_players],
+            recent_deaths: Vec::with_capacity(12),
+        }
+    }
+
+    fn reset(&mut self, accums: &[PlayerAccum], round: &ParsedRound) -> (u8, u8) {
+        let mut ct_alive: u8 = 0;
+        let mut t_alive: u8 = 0;
+        for (idx, acc) in accums.iter().enumerate() {
+            let side = side_for_team(round, acc.team);
+            self.alive_side[idx] = Some(side);
+            match side {
+                Side::Ct => ct_alive = ct_alive.saturating_add(1),
+                Side::T => t_alive = t_alive.saturating_add(1),
+            }
+            self.round_state[idx] = RoundPlayerState::default();
+            self.victim_hp[idx] = 100;
+        }
+        self.recent_deaths.clear();
+        (ct_alive, t_alive)
+    }
 }
 
 /// Chronological round event used to merge kills and bomb state transitions.
@@ -121,6 +156,7 @@ enum ChronoEvent<'a> {
 }
 
 impl<'a> ChronoEvent<'a> {
+    #[inline]
     fn sort_key(&self) -> (i32, i64, u8) {
         match self {
             ChronoEvent::Kill(k) => (k.tick, (k.time_seconds * 1000.0).round() as i64, 0),
@@ -129,41 +165,42 @@ impl<'a> ChronoEvent<'a> {
     }
 }
 
-/// Tracked death for 5-second trade detection.
+/// Tracked death for 5-second trade detection (zero heap allocations).
+#[derive(Debug, Clone, Copy)]
 struct RecentDeath {
     time_seconds: f64,
-    victim_id: String,
-    killer_id: String,
+    victim_idx: usize,
+    killer_idx: usize,
     victim_side: Side,
     traded: bool,
 }
 
-/// Returns `true` if the weapon name corresponds to CS2 utility / grenade damage.
-pub fn is_utility_weapon(weapon: &str) -> bool {
-    let w = weapon.to_ascii_lowercase();
-    w.contains("hegrenade")
-        || w.contains("inferno")
-        || w.contains("molotov")
-        || w.contains("incgrenade")
-        || w.contains("flashbang")
-        || w.contains("smokegrenade")
-        || w.contains("decoy")
-}
-
 /// Analyzes a normalized [`ParsedMatch`] into full CS2 telemetry, Round Swing
-/// timelines, HLTV-style ratings, and match highlights.
+/// timelines, Aim Stats, and HLTV-style composite ratings.
 pub fn analyze_match(parsed: &ParsedMatch) -> MatchAnalysis {
-    let mut player_map: HashMap<String, PlayerAccum> = HashMap::new();
+    let round_count = parsed.rounds.len();
+    let initial_cap = parsed.players.len().max(10);
+    let mut accums: Vec<PlayerAccum> = Vec::with_capacity(initial_cap);
+    let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(initial_cap);
+
     for p in &parsed.players {
-        player_map
-            .entry(p.steam_id.clone())
-            .or_insert_with(|| PlayerAccum::new(p.steam_id.clone(), p.name.clone(), p.team));
+        if p.steam_id.is_empty() || id_to_idx.contains_key(&p.steam_id) {
+            continue;
+        }
+        let idx = accums.len();
+        id_to_idx.insert(p.steam_id.clone(), idx);
+        accums.push(PlayerAccum::new(
+            p.steam_id.clone(),
+            p.name.clone(),
+            p.team,
+            round_count,
+        ));
     }
 
-    // Ensure any player referenced in round events also exists in `player_map`
-    // (guards against partial rosters in messy real demos).
+    // Ensure any player referenced in round events also exists in `accums`
+    // (guards against partial rosters or missing attacker_side in messy real demos).
     for round in &parsed.rounds {
-        ensure_round_players_registered(round, &mut player_map);
+        ensure_round_players_registered(round, round_count, &mut accums, &mut id_to_idx);
     }
 
     let first_half_cutoff = detect_first_half_cutoff(&parsed.rounds);
@@ -175,8 +212,8 @@ pub fn analyze_match(parsed: &ParsedMatch) -> MatchAnalysis {
     let mut first_half_b: u32 = 0;
     let mut second_half_b: u32 = 0;
 
-    let mut analyzed_rounds = Vec::with_capacity(parsed.rounds.len());
-    let mut best_single_round: Option<BiggestSwingRound> = None;
+    let mut analyzed_rounds = Vec::with_capacity(round_count);
+    let mut scratch = RoundScratch::new(accums.len());
 
     for round in &parsed.rounds {
         match round.winner {
@@ -198,27 +235,31 @@ pub fn analyze_match(parsed: &ParsedMatch) -> MatchAnalysis {
             }
         }
 
-        let (round_analysis, round_highlight) =
-            analyze_round(round, score_a, score_b, &mut player_map);
+        let round_analysis = analyze_round(
+            round,
+            score_a,
+            score_b,
+            &mut accums,
+            &id_to_idx,
+            &mut scratch,
+        );
         analyzed_rounds.push(round_analysis);
-
-        if let Some(cand) = round_highlight {
-            let replace = match &best_single_round {
-                None => true,
-                Some(prev) => cand.swing_percent > prev.swing_percent,
-            };
-            if replace {
-                best_single_round = Some(cand);
-            }
-        }
     }
 
-    let mut players: Vec<PlayerStats> = player_map
-        .into_values()
-        .map(finalize_player_stats)
+    // Compute per-player Aim Stats using the finalized dense player index table.
+    let roster: Vec<PlayerRef<'_>> = accums
+        .iter()
+        .map(|a| PlayerRef {
+            steam_id: a.steam_id.as_str(),
+            name: a.name.as_str(),
+            team: a.team,
+        })
         .collect();
+    let mut aim_stats = compute_aim_stats(parsed, &roster, &id_to_idx);
 
-    // Sort by composite rating descending, then round swing, kills, name.
+    let mut players: Vec<PlayerStats> = accums.into_iter().map(finalize_player_stats).collect();
+
+    // Sort players by composite rating descending, then round swing, kills, name.
     players.sort_by(|a, b| {
         cmp_f64_desc(a.rating, b.rating)
             .then_with(|| cmp_f64_desc(a.round_swing_percent, b.round_swing_percent))
@@ -226,12 +267,22 @@ pub fn analyze_match(parsed: &ParsedMatch) -> MatchAnalysis {
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let highlights = build_highlights(&players, best_single_round);
+    // Align `aim_stats` to match the sorted `players` order.
+    let rank_by_id: HashMap<&str, usize> = players
+        .iter()
+        .enumerate()
+        .map(|(rank, p)| (p.steam_id.as_str(), rank))
+        .collect();
+    aim_stats.sort_by_key(|a| {
+        rank_by_id
+            .get(a.steam_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
 
     let match_info = MatchInfo {
         filename: parsed.filename.clone(),
         map_name: parsed.map_name.clone(),
-        tickrate: parsed.tickrate,
         total_rounds: parsed.rounds.len() as u32,
         duration_seconds: round2(parsed.duration_seconds),
         parse_time_ms: parsed.parse_time_ms,
@@ -256,8 +307,8 @@ pub fn analyze_match(parsed: &ParsedMatch) -> MatchAnalysis {
     MatchAnalysis {
         match_info,
         players,
+        aim_stats,
         rounds: analyzed_rounds,
-        highlights,
     }
 }
 
@@ -272,6 +323,7 @@ fn detect_first_half_cutoff(rounds: &[ParsedRound]) -> u32 {
     12
 }
 
+#[inline]
 fn team_for_side(round: &ParsedRound, side: Side) -> TeamId {
     match side {
         Side::Ct => round.ct_team,
@@ -279,6 +331,7 @@ fn team_for_side(round: &ParsedRound, side: Side) -> TeamId {
     }
 }
 
+#[inline]
 fn side_for_team(round: &ParsedRound, team: TeamId) -> Side {
     if team == round.ct_team {
         Side::Ct
@@ -289,47 +342,55 @@ fn side_for_team(round: &ParsedRound, team: TeamId) -> Side {
 
 fn ensure_round_players_registered(
     round: &ParsedRound,
-    players: &mut HashMap<String, PlayerAccum>,
+    round_count: usize,
+    accums: &mut Vec<PlayerAccum>,
+    id_to_idx: &mut HashMap<String, usize>,
 ) {
     let mut register = |steam_id: &str, side: Side| {
-        if steam_id.is_empty() {
+        if steam_id.is_empty() || id_to_idx.contains_key(steam_id) {
             return;
         }
-        players.entry(steam_id.to_string()).or_insert_with(|| {
-            let short_id = if steam_id.len() > 6 {
-                &steam_id[steam_id.len() - 6..]
-            } else {
-                steam_id
-            };
-            PlayerAccum::new(
-                steam_id.to_string(),
-                format!("Player_{}", short_id),
-                team_for_side(round, side),
-            )
-        });
+        let short_id = if steam_id.len() > 6 {
+            &steam_id[steam_id.len() - 6..]
+        } else {
+            steam_id
+        };
+        let idx = accums.len();
+        id_to_idx.insert(steam_id.to_string(), idx);
+        accums.push(PlayerAccum::new(
+            steam_id.to_string(),
+            format!("Player_{}", short_id),
+            team_for_side(round, side),
+            round_count,
+        ));
     };
 
     for k in &round.kills {
         register(&k.victim_steam_id, k.victim_side);
-        if let (Some(att), Some(side)) = (&k.attacker_steam_id, k.attacker_side) {
-            register(att, side);
+        let inferred_att_side = k.attacker_side.unwrap_or_else(|| k.victim_side.opposite());
+        if let Some(att) = k.attacker_steam_id.as_deref() {
+            register(att, inferred_att_side);
         }
-        if let (Some(assister), Some(side)) = (&k.assister_steam_id, k.attacker_side) {
-            register(assister, side);
+        if let Some(assister) = k.assister_steam_id.as_deref() {
+            register(assister, inferred_att_side);
         }
     }
     for d in &round.damages {
         register(&d.victim_steam_id, d.victim_side);
-        if let (Some(att), Some(side)) = (&d.attacker_steam_id, d.attacker_side) {
-            register(att, side);
+        if let Some(att) = d.attacker_steam_id.as_deref() {
+            let inferred_att_side = d.attacker_side.unwrap_or_else(|| d.victim_side.opposite());
+            register(att, inferred_att_side);
         }
+    }
+    for s in &round.shots {
+        register(&s.player_steam_id, s.player_side);
     }
     for f in &round.flashes {
         register(&f.attacker_steam_id, f.attacker_side);
         register(&f.victim_steam_id, f.victim_side);
     }
     for b in &round.bomb_events {
-        if let Some(pid) = &b.player_steam_id {
+        if let Some(pid) = b.player_steam_id.as_deref() {
             let side = match b.event_type {
                 BombEventType::Planted | BombEventType::Exploded => Side::T,
                 BombEventType::Defused => Side::Ct,
@@ -343,48 +404,29 @@ fn analyze_round(
     round: &ParsedRound,
     score_a: u32,
     score_b: u32,
-    players: &mut HashMap<String, PlayerAccum>,
-) -> (RoundAnalysis, Option<BiggestSwingRound>) {
-    // Build initial alive rosters for CT and T sides.
-    let mut ct_alive: HashSet<String> = HashSet::new();
-    let mut t_alive: HashSet<String> = HashSet::new();
-    let mut round_state: HashMap<String, RoundPlayerState> = HashMap::new();
-    let mut name_lookup: HashMap<String, String> = HashMap::new();
-
-    for (steam_id, acc) in players.iter() {
-        name_lookup.insert(steam_id.clone(), acc.name.clone());
-        let side = side_for_team(round, acc.team);
-        match side {
-            Side::Ct => {
-                ct_alive.insert(steam_id.clone());
-            }
-            Side::T => {
-                t_alive.insert(steam_id.clone());
-            }
-        }
-        round_state.insert(steam_id.clone(), RoundPlayerState::default());
-    }
+    accums: &mut [PlayerAccum],
+    id_to_idx: &HashMap<String, usize>,
+    scratch: &mut RoundScratch,
+) -> RoundAnalysis {
+    let (mut ct_alive, mut t_alive) = scratch.reset(accums, round);
 
     let econ_ratio = compute_econ_diff_ratio(round.ct_equip_value, round.t_equip_value);
     let mut bomb_planted = false;
     let mut bomb_defused = false;
-    let mut current_ct_prob = ct_win_prob(
-        ct_alive.len().min(5) as u8,
-        t_alive.len().min(5) as u8,
-        false,
-        econ_ratio,
-    );
+    let mut round_decided = false;
+    let mut current_ct_prob = ct_win_prob(ct_alive.min(5), t_alive.min(5), false, econ_ratio);
 
-    let mut win_prob_timeline = vec![WinProbPoint {
+    let event_cap = round.kills.len() + round.bomb_events.len();
+    let mut win_prob_timeline = Vec::with_capacity(event_cap + 2);
+    win_prob_timeline.push(WinProbPoint {
         time_seconds: 0.0,
         ct_win_prob: round4(current_ct_prob),
         label: "Round Start".to_string(),
-    }];
-    let mut swing_events: Vec<RoundSwingEvent> = Vec::new();
+    });
+    let mut swing_events: Vec<RoundSwingEvent> = Vec::with_capacity(event_cap);
 
     // Merge kills and bomb events in strict chronological order.
-    let mut chrono: Vec<ChronoEvent<'_>> =
-        Vec::with_capacity(round.kills.len() + round.bomb_events.len());
+    let mut chrono: Vec<ChronoEvent<'_>> = Vec::with_capacity(event_cap);
     for k in &round.kills {
         chrono.push(ChronoEvent::Kill(k));
     }
@@ -394,63 +436,70 @@ fn analyze_round(
     chrono.sort_by_key(|e| e.sort_key());
 
     let mut opening_recorded = false;
-    let mut recent_deaths: Vec<RecentDeath> = Vec::new();
-    let mut ct_clutch: Option<(String, u8)> = None;
-    let mut t_clutch: Option<(String, u8)> = None;
+    let mut ct_clutch: Option<(usize, u8)> = None;
+    let mut t_clutch: Option<(usize, u8)> = None;
 
     // Check if a round started in a 1vX state (rare, e.g. DC/small test roster).
-    check_clutch_trigger(&ct_alive, &t_alive, &mut ct_clutch, &mut t_clutch);
+    check_clutch_trigger(
+        &scratch.alive_side,
+        ct_alive,
+        t_alive,
+        &mut ct_clutch,
+        &mut t_clutch,
+    );
+
+    let has_valid_end_tick = round.end_tick > round.freeze_end_tick;
 
     for ev in chrono {
         match ev {
             ChronoEvent::Kill(kill) => {
-                // Skip duplicate death if victim already removed.
-                let victim_was_alive = match kill.victim_side {
-                    Side::Ct => ct_alive.contains(&kill.victim_steam_id),
-                    Side::T => t_alive.contains(&kill.victim_steam_id),
+                let Some(&vic_idx) = id_to_idx.get(kill.victim_steam_id.as_str()) else {
+                    continue;
                 };
-                if !victim_was_alive {
+                // Deduplicate strictly on whether this victim has already died in this round
+                // (never drop a valid kill due to a team/side lookup discrepancy).
+                if scratch.round_state[vic_idx].died {
                     continue;
                 }
 
-                let ct_before = ct_alive.len().min(5) as u8;
-                let t_before = t_alive.len().min(5) as u8;
+                let is_post_round =
+                    round_decided || (has_valid_end_tick && kill.tick > round.end_tick);
+                let ct_before = ct_alive.min(5);
+                let t_before = t_alive.min(5);
                 let p_before = current_ct_prob;
 
-                // Remove victim from alive pool.
-                match kill.victim_side {
-                    Side::Ct => {
-                        ct_alive.remove(&kill.victim_steam_id);
-                    }
-                    Side::T => {
-                        t_alive.remove(&kill.victim_steam_id);
-                    }
+                // Remove victim from whichever alive side currently tracks them.
+                let removed_side = scratch.alive_side[vic_idx].take().unwrap_or(kill.victim_side);
+                match removed_side {
+                    Side::Ct => ct_alive = ct_alive.saturating_sub(1),
+                    Side::T => t_alive = t_alive.saturating_sub(1),
                 }
 
-                let p_after = ct_win_prob(
-                    ct_alive.len().min(5) as u8,
-                    t_alive.len().min(5) as u8,
-                    bomb_planted,
-                    econ_ratio,
-                );
+                // Post-round exit kills count toward K/D/HS/KAST/multi-kills, while keeping
+                // round win-probability locked once the round outcome is already decided.
+                let p_after = if is_post_round {
+                    p_before
+                } else {
+                    ct_win_prob(ct_alive.min(5), t_alive.min(5), bomb_planted, econ_ratio)
+                };
                 current_ct_prob = p_after;
 
                 // Raw win-probability delta in percentage points from CT perspective.
                 let ct_delta_pct = (p_after - p_before) * 100.0;
 
                 let attacker_id = kill.attacker_steam_id.as_deref().filter(|s| !s.is_empty());
-                let is_suicide = attacker_id.is_none() || attacker_id == Some(kill.victim_steam_id.as_str());
+                let att_idx_opt = attacker_id.and_then(|id| id_to_idx.get(id).copied());
+                let is_suicide = att_idx_opt.is_none() || att_idx_opt == Some(vic_idx);
                 let is_teamkill = !is_suicide && kill.attacker_side == Some(kill.victim_side);
                 let is_enemy_kill = !is_suicide && !is_teamkill;
 
                 // Mark victim death.
-                if let Some(st) = round_state.get_mut(&kill.victim_steam_id) {
-                    st.died = true;
+                scratch.round_state[vic_idx].died = true;
+                if !is_post_round {
+                    scratch.round_state[vic_idx].died_in_round = true;
                 }
-                if let Some(acc) = players.get_mut(&kill.victim_steam_id) {
-                    acc.deaths += 1;
-                    acc.side_mut(kill.victim_side).deaths += 1;
-                }
+                accums[vic_idx].deaths += 1;
+                accums[vic_idx].side_mut(kill.victim_side).deaths += 1;
 
                 let mut is_opening = false;
                 let mut is_trade = false;
@@ -458,148 +507,132 @@ fn analyze_round(
                 let target_swing_pct: f64;
 
                 if is_enemy_kill {
-                    let att_id = attacker_id.unwrap();
-                    let att_side = kill.attacker_side.unwrap_or_else(|| kill.victim_side.opposite());
+                    let att_idx = att_idx_opt.unwrap();
+                    let att_side = kill
+                        .attacker_side
+                        .unwrap_or_else(|| kill.victim_side.opposite());
 
-                    // Positive win-probability gain for attacker's team.
-                    let team_gain_pct = match att_side {
-                        Side::Ct => ct_delta_pct,
-                        Side::T => -ct_delta_pct,
-                    }
-                    .max(0.0);
+                    // Positive win-probability gain for attacker's team (0.0 for post-round kills).
+                    let team_gain_pct = if is_post_round {
+                        0.0
+                    } else {
+                        match att_side {
+                            Side::Ct => ct_delta_pct,
+                            Side::T => -ct_delta_pct,
+                        }
+                        .max(0.0)
+                    };
 
                     // Valid teammate assister check.
-                    let valid_assister = kill.assister_steam_id.as_deref().filter(|aid| {
-                        !aid.is_empty()
-                            && *aid != att_id
-                            && *aid != kill.victim_steam_id.as_str()
-                            && players
-                                .get(*aid)
-                                .map(|p| side_for_team(round, p.team) == att_side)
-                                .unwrap_or(true)
-                    });
+                    let valid_assister_idx = kill
+                        .assister_steam_id
+                        .as_deref()
+                        .filter(|aid| !aid.is_empty())
+                        .and_then(|aid| id_to_idx.get(aid).copied())
+                        .filter(|&a_idx| {
+                            a_idx != att_idx
+                                && a_idx != vic_idx
+                                && side_for_team(round, accums[a_idx].team) == att_side
+                        });
 
-                    if let Some(assister_id) = valid_assister {
+                    if let Some(assister_idx) = valid_assister_idx {
                         actor_swing_pct = team_gain_pct * KILLER_ASSISTED_SWING_SHARE;
                         let assister_swing = team_gain_pct * ASSISTER_SWING_SHARE;
-                        if let Some(st) = round_state.get_mut(assister_id) {
-                            st.swing += assister_swing;
-                            st.had_assist = true;
-                        }
-                        if let Some(acc) = players.get_mut(assister_id) {
-                            acc.assists += 1;
-                            if kill.assisted_flash {
-                                acc.flash_assists += 1;
-                            }
+                        scratch.round_state[assister_idx].swing += assister_swing;
+                        scratch.round_state[assister_idx].had_assist = true;
+                        accums[assister_idx].assists += 1;
+                        if kill.assisted_flash {
+                            accums[assister_idx].flash_assists += 1;
                         }
                     } else {
                         actor_swing_pct = team_gain_pct;
                     }
                     target_swing_pct = -team_gain_pct;
 
-                    // Opening kill / death detection (first enemy kill of the round).
-                    if !opening_recorded {
+                    // Opening kill / death detection (first in-round enemy kill).
+                    if !opening_recorded && !is_post_round {
                         opening_recorded = true;
                         is_opening = true;
-                        if let Some(acc) = players.get_mut(att_id) {
-                            acc.opening_kills += 1;
-                        }
-                        if let Some(acc) = players.get_mut(&kill.victim_steam_id) {
-                            acc.opening_deaths += 1;
-                        }
-                        if let Some(st) = round_state.get_mut(att_id) {
-                            st.got_opening = true;
-                        }
+                        accums[att_idx].opening_kills += 1;
+                        accums[vic_idx].opening_deaths += 1;
                     }
 
                     // Trade kill / traded death detection within 5.0 seconds.
-                    for prev in &mut recent_deaths {
+                    for prev in &mut scratch.recent_deaths {
                         let dt = kill.time_seconds - prev.time_seconds;
-                        if prev.killer_id == kill.victim_steam_id
+                        if prev.killer_idx == vic_idx
                             && prev.victim_side == att_side
                             && (0.0..=TRADE_WINDOW_SECONDS).contains(&dt)
                         {
                             is_trade = true;
                             if !prev.traded {
                                 prev.traded = true;
-                                if let Some(st) = round_state.get_mut(&prev.victim_id) {
-                                    st.was_traded = true;
-                                }
-                                if let Some(acc) = players.get_mut(&prev.victim_id) {
-                                    acc.traded_deaths += 1;
-                                }
+                                scratch.round_state[prev.victim_idx].was_traded = true;
+                                accums[prev.victim_idx].traded_deaths += 1;
                             }
                         }
                     }
                     if is_trade {
-                        if let Some(acc) = players.get_mut(att_id) {
-                            acc.trade_kills += 1;
-                        }
+                        accums[att_idx].trade_kills += 1;
                     }
 
                     // Credit attacker kill & swing.
-                    if let Some(st) = round_state.get_mut(att_id) {
-                        st.kills += 1;
-                        st.swing += actor_swing_pct;
+                    scratch.round_state[att_idx].kills += 1;
+                    scratch.round_state[att_idx].swing += actor_swing_pct;
+                    accums[att_idx].kills += 1;
+                    if kill.headshot {
+                        accums[att_idx].headshots += 1;
                     }
-                    if let Some(acc) = players.get_mut(att_id) {
-                        acc.kills += 1;
-                        if kill.headshot {
-                            acc.headshots += 1;
-                        }
-                        acc.side_mut(att_side).kills += 1;
-                    }
-                    if let Some(st) = round_state.get_mut(&kill.victim_steam_id) {
-                        st.swing += target_swing_pct;
-                    }
+                    accums[att_idx].side_mut(att_side).kills += 1;
+                    scratch.round_state[vic_idx].swing += target_swing_pct;
 
-                    recent_deaths.push(RecentDeath {
+                    scratch.recent_deaths.push(RecentDeath {
                         time_seconds: kill.time_seconds,
-                        victim_id: kill.victim_steam_id.clone(),
-                        killer_id: att_id.to_string(),
+                        victim_idx: vic_idx,
+                        killer_idx: att_idx,
                         victim_side: kill.victim_side,
                         traded: false,
                     });
                 } else if is_teamkill {
                     // Teamkill harms own team's win probability: assign negative swing to attacker.
-                    let own_team_delta = match kill.victim_side {
-                        Side::Ct => ct_delta_pct,
-                        Side::T => -ct_delta_pct,
-                    }
-                    .min(0.0);
+                    let own_team_delta = if is_post_round {
+                        0.0
+                    } else {
+                        match kill.victim_side {
+                            Side::Ct => ct_delta_pct,
+                            Side::T => -ct_delta_pct,
+                        }
+                        .min(0.0)
+                    };
                     actor_swing_pct = own_team_delta;
                     target_swing_pct = 0.0;
-                    if let Some(att_id) = attacker_id {
-                        if let Some(st) = round_state.get_mut(att_id) {
-                            st.swing += actor_swing_pct;
-                        }
+                    if let Some(att_idx) = att_idx_opt {
+                        scratch.round_state[att_idx].swing += actor_swing_pct;
                     }
                 } else {
                     // Suicide harms own team's win probability: assign negative swing to victim.
-                    let own_team_delta = match kill.victim_side {
-                        Side::Ct => ct_delta_pct,
-                        Side::T => -ct_delta_pct,
-                    }
-                    .min(0.0);
+                    let own_team_delta = if is_post_round {
+                        0.0
+                    } else {
+                        match kill.victim_side {
+                            Side::Ct => ct_delta_pct,
+                            Side::T => -ct_delta_pct,
+                        }
+                        .min(0.0)
+                    };
                     actor_swing_pct = 0.0;
                     target_swing_pct = own_team_delta;
-                    if let Some(st) = round_state.get_mut(&kill.victim_steam_id) {
-                        st.swing += target_swing_pct;
-                    }
+                    scratch.round_state[vic_idx].swing += target_swing_pct;
                 }
 
-                let actor_name = attacker_id
-                    .and_then(|id| name_lookup.get(id))
-                    .cloned();
-                let target_name = name_lookup.get(&kill.victim_steam_id).cloned();
+                let actor_name = att_idx_opt.map(|i| accums[i].name.clone());
+                let target_name = Some(accums[vic_idx].name.clone());
 
-                let label = match (&actor_name, &target_name) {
+                let label = match (actor_name.as_deref(), target_name.as_deref()) {
                     (Some(a), Some(v)) if is_enemy_kill => {
                         format!("{} killed {} ({})", a, v, kill.weapon)
                     }
-                    (Some(a), Some(v)) if is_teamkill => {
-                        format!("{} teamkilled {}", a, v)
-                    }
+                    (Some(a), Some(v)) if is_teamkill => format!("{} teamkilled {}", a, v),
                     (_, Some(v)) => format!("{} died", v),
                     _ => "Kill".to_string(),
                 };
@@ -637,13 +670,33 @@ fn analyze_round(
                     target_swing_percent: round2(target_swing_pct),
                 });
 
-                // Check for 1vX clutch initiation after the alive state changes.
-                check_clutch_trigger(&ct_alive, &t_alive, &mut ct_clutch, &mut t_clutch);
+                // Mark round decided if elimination just completed during live play.
+                if !is_post_round
+                    && ((ct_alive == 0 && t_alive > 0)
+                        || (t_alive == 0 && ct_alive > 0 && !bomb_planted))
+                {
+                    round_decided = true;
+                }
+
+                // Check for 1vX clutch initiation only while round outcome is still live.
+                if !is_post_round && !round_decided {
+                    check_clutch_trigger(
+                        &scratch.alive_side,
+                        ct_alive,
+                        t_alive,
+                        &mut ct_clutch,
+                        &mut t_clutch,
+                    );
+                }
             }
             ChronoEvent::Bomb(bomb) => {
-                let ct_before = ct_alive.len().min(5) as u8;
-                let t_before = t_alive.len().min(5) as u8;
+                let ct_before = ct_alive.min(5);
+                let t_before = t_alive.min(5);
                 let p_before = current_ct_prob;
+                let actor_idx = bomb
+                    .player_steam_id
+                    .as_deref()
+                    .and_then(|id| id_to_idx.get(id).copied());
 
                 match bomb.event_type {
                     BombEventType::Planted => {
@@ -651,23 +704,20 @@ fn analyze_round(
                             continue;
                         }
                         bomb_planted = true;
-                        let p_after = ct_win_prob(ct_before, t_before, true, econ_ratio);
+                        let p_after = if round_decided {
+                            p_before
+                        } else {
+                            ct_win_prob(ct_before, t_before, true, econ_ratio)
+                        };
                         current_ct_prob = p_after;
 
                         let t_gain_pct = ((p_before - p_after) * 100.0).max(0.0);
-                        if let Some(pid) = bomb.player_steam_id.as_deref() {
-                            if let Some(st) = round_state.get_mut(pid) {
-                                st.swing += t_gain_pct;
-                                st.planted_bomb = true;
-                            }
+                        if let Some(p_idx) = actor_idx {
+                            scratch.round_state[p_idx].swing += t_gain_pct;
                         }
 
-                        let actor_name = bomb
-                            .player_steam_id
-                            .as_deref()
-                            .and_then(|id| name_lookup.get(id))
-                            .cloned();
-                        let label = match (&actor_name, &bomb.site) {
+                        let actor_name = actor_idx.map(|i| accums[i].name.clone());
+                        let label = match (actor_name.as_deref(), bomb.site.as_deref()) {
                             (Some(n), Some(site)) => format!("{} planted C4 ({})", n, site),
                             (Some(n), None) => format!("{} planted C4", n),
                             (None, Some(site)) => format!("Bomb Planted ({})", site),
@@ -702,23 +752,17 @@ fn analyze_round(
                     }
                     BombEventType::Defused => {
                         bomb_defused = true;
+                        round_decided = true;
                         let p_after = 1.0;
                         current_ct_prob = p_after;
 
                         let ct_gain_pct = ((p_after - p_before) * 100.0).max(0.0);
-                        if let Some(pid) = bomb.player_steam_id.as_deref() {
-                            if let Some(st) = round_state.get_mut(pid) {
-                                st.swing += ct_gain_pct;
-                                st.defused_bomb = true;
-                            }
+                        if let Some(p_idx) = actor_idx {
+                            scratch.round_state[p_idx].swing += ct_gain_pct;
                         }
 
-                        let actor_name = bomb
-                            .player_steam_id
-                            .as_deref()
-                            .and_then(|id| name_lookup.get(id))
-                            .cloned();
-                        let label = match &actor_name {
+                        let actor_name = actor_idx.map(|i| accums[i].name.clone());
+                        let label = match actor_name.as_deref() {
                             Some(n) => format!("{} defused C4", n),
                             None => "Bomb Defused".to_string(),
                         };
@@ -750,6 +794,7 @@ fn analyze_round(
                         });
                     }
                     BombEventType::Exploded => {
+                        round_decided = true;
                         let p_after = 0.0;
                         current_ct_prob = p_after;
 
@@ -762,11 +807,7 @@ fn analyze_round(
                             time_seconds: round2(bomb.time_seconds),
                             event_type: "bomb_exploded".to_string(),
                             actor_steam_id: bomb.player_steam_id.clone(),
-                            actor_name: bomb
-                                .player_steam_id
-                                .as_deref()
-                                .and_then(|id| name_lookup.get(id))
-                                .cloned(),
+                            actor_name: actor_idx.map(|i| accums[i].name.clone()),
                             actor_side: Some(Side::T),
                             target_steam_id: None,
                             target_name: None,
@@ -795,17 +836,28 @@ fn analyze_round(
     };
 
     // If CTs won by running out the clock while Ts were still alive, share the
-    // remaining win-probability gain among surviving CTs who held the sites.
+    // remaining win-probability gain among CTs who survived until the clock expired.
     if round.end_reason == RoundEndReason::TimeRanOut
         && round.winner_side == Side::Ct
         && current_ct_prob < 1.0
-        && !ct_alive.is_empty()
     {
-        let remaining_pct = (1.0 - current_ct_prob) * 100.0;
-        let per_survivor = remaining_pct / ct_alive.len() as f64;
-        for pid in &ct_alive {
-            if let Some(st) = round_state.get_mut(pid) {
-                st.swing += per_survivor;
+        let mut ct_survivors: usize = 0;
+        for (idx, acc) in accums.iter().enumerate() {
+            if side_for_team(round, acc.team) == Side::Ct
+                && !scratch.round_state[idx].died_in_round
+            {
+                ct_survivors += 1;
+            }
+        }
+        if ct_survivors > 0 {
+            let remaining_pct = (1.0 - current_ct_prob) * 100.0;
+            let per_survivor = remaining_pct / ct_survivors as f64;
+            for (idx, acc) in accums.iter().enumerate() {
+                if side_for_team(round, acc.team) == Side::Ct
+                    && !scratch.round_state[idx].died_in_round
+                {
+                    scratch.round_state[idx].swing += per_survivor;
+                }
             }
         }
     }
@@ -834,8 +886,8 @@ fn analyze_round(
     }
 
     // Aggregate enemy damage (capped to each victim's 100 HP pool per round) & utility damage.
-    let mut victim_hp: HashMap<String, i32> = HashMap::new();
-    let mut sorted_damages: Vec<_> = round.damages.iter().collect();
+    let mut sorted_damages: Vec<&ParsedDamage> = Vec::with_capacity(round.damages.len());
+    sorted_damages.extend(round.damages.iter());
     sorted_damages.sort_by_key(|d| d.tick);
 
     for dmg in sorted_damages {
@@ -848,23 +900,33 @@ fn analyze_round(
         if dmg.dmg_health <= 0 {
             continue;
         }
-        let hp = victim_hp.entry(dmg.victim_steam_id.clone()).or_insert(100);
+        let (Some(&att_idx), Some(&vic_idx)) = (
+            id_to_idx.get(att_id),
+            id_to_idx.get(dmg.victim_steam_id.as_str()),
+        ) else {
+            continue;
+        };
+        if att_idx == vic_idx {
+            continue;
+        }
+
+        let hp = &mut scratch.victim_hp[vic_idx];
         let effective = dmg.dmg_health.min(*hp).max(0);
         *hp -= effective;
         if effective == 0 {
             continue;
         }
+
         let eff_u32 = effective as u32;
-        if let Some(st) = round_state.get_mut(att_id) {
-            st.damage += eff_u32;
-        }
-        if let Some(acc) = players.get_mut(att_id) {
-            acc.damage += eff_u32;
-            let side = dmg.attacker_side.unwrap_or_else(|| side_for_team(round, acc.team));
-            acc.side_mut(side).damage += eff_u32;
-            if is_utility_weapon(&dmg.weapon) {
-                acc.utility_damage += eff_u32;
-            }
+        scratch.round_state[att_idx].damage += eff_u32;
+        let acc = &mut accums[att_idx];
+        acc.damage += eff_u32;
+        let side = dmg
+            .attacker_side
+            .unwrap_or_else(|| side_for_team(round, acc.team));
+        acc.side_mut(side).damage += eff_u32;
+        if is_utility_weapon(&dmg.weapon) {
+            acc.utility_damage += eff_u32;
         }
     }
 
@@ -874,24 +936,21 @@ fn analyze_round(
             && flash.attacker_steam_id != flash.victim_steam_id
             && flash.blind_duration >= 1.0
         {
-            if let Some(acc) = players.get_mut(&flash.attacker_steam_id) {
-                acc.enemies_flashed += 1;
+            if let Some(&att_idx) = id_to_idx.get(flash.attacker_steam_id.as_str()) {
+                accums[att_idx].enemies_flashed += 1;
             }
         }
     }
 
     // Resolve clutches for CT and T sides.
-    resolve_clutch(ct_clutch, Side::Ct, round.winner_side, players, &mut round_state);
-    resolve_clutch(t_clutch, Side::T, round.winner_side, players, &mut round_state);
+    resolve_clutch(ct_clutch, Side::Ct, round.winner_side, accums);
+    resolve_clutch(t_clutch, Side::T, round.winner_side, accums);
 
-    // Commit per-round KAST, multi-kills, swings, and identify Round MVP & top single-round swing.
-    let mut mvp: Option<(String, String, f64, u32, u32)> = None;
-    let mut round_best_swing: Option<BiggestSwingRound> = None;
+    // Commit per-round KAST, multi-kills, swings, and identify Round MVP.
+    let mut mvp: Option<(usize, f64, u32, u32)> = None;
 
-    for (steam_id, st) in &round_state {
-        let Some(acc) = players.get_mut(steam_id) else {
-            continue;
-        };
+    for (idx, acc) in accums.iter_mut().enumerate() {
+        let st = scratch.round_state[idx];
         let side = side_for_team(round, acc.team);
         let survived = !st.died;
         let kast = st.kills > 0 || st.had_assist || survived || st.was_traded;
@@ -925,50 +984,30 @@ fn analyze_round(
 
         // Round MVP: highest round swing on the winning team.
         if acc.team == round.winner {
-            let is_better = match &mvp {
+            let is_better = match mvp {
                 None => true,
-                Some((_, _, best_sw, best_k, best_d)) => {
-                    st.swing > *best_sw + 1e-9
-                        || ((st.swing - *best_sw).abs() <= 1e-9
-                            && (st.kills, st.damage) > (*best_k, *best_d))
+                Some((_, best_sw, best_k, best_d)) => {
+                    st.swing > best_sw + 1e-9
+                        || ((st.swing - best_sw).abs() <= 1e-9
+                            && (st.kills, st.damage) > (best_k, best_d))
                 }
             };
             if is_better {
-                mvp = Some((
-                    steam_id.clone(),
-                    acc.name.clone(),
-                    st.swing,
-                    st.kills,
-                    st.damage,
-                ));
-            }
-        }
-
-        // Track candidate for match-wide BiggestSwingRound.
-        if st.swing > 0.0 {
-            let candidate_swing = round2(st.swing);
-            let replace = match &round_best_swing {
-                None => true,
-                Some(prev) => candidate_swing > prev.swing_percent,
-            };
-            if replace {
-                round_best_swing = Some(BiggestSwingRound {
-                    round_number: round.round_number,
-                    player_name: acc.name.clone(),
-                    steam_id: steam_id.clone(),
-                    swing_percent: candidate_swing,
-                    summary: format_round_swing_summary(st, side),
-                });
+                mvp = Some((idx, st.swing, st.kills, st.damage));
             }
         }
     }
 
     let (mvp_steam_id, mvp_name, mvp_swing_percent) = match mvp {
-        Some((id, name, swing, _, _)) => (Some(id), Some(name), round2(swing)),
+        Some((idx, swing, _, _)) => (
+            Some(accums[idx].steam_id.clone()),
+            Some(accums[idx].name.clone()),
+            round2(swing),
+        ),
         None => (None, None, 0.0),
     };
 
-    let analysis = RoundAnalysis {
+    RoundAnalysis {
         round_number: round.round_number,
         winner: round.winner,
         winner_side: round.winner_side,
@@ -988,42 +1027,38 @@ fn analyze_round(
         mvp_swing_percent,
         win_prob_timeline,
         events: swing_events,
-    };
-
-    (analysis, round_best_swing)
+    }
 }
 
 fn check_clutch_trigger(
-    ct_alive: &HashSet<String>,
-    t_alive: &HashSet<String>,
-    ct_clutch: &mut Option<(String, u8)>,
-    t_clutch: &mut Option<(String, u8)>,
+    alive_side: &[Option<Side>],
+    ct_alive: u8,
+    t_alive: u8,
+    ct_clutch: &mut Option<(usize, u8)>,
+    t_clutch: &mut Option<(usize, u8)>,
 ) {
-    if ct_clutch.is_none() && ct_alive.len() == 1 && !t_alive.is_empty() {
-        if let Some(only_ct) = ct_alive.iter().next() {
-            *ct_clutch = Some((only_ct.clone(), t_alive.len().min(5) as u8));
+    if ct_clutch.is_none() && ct_alive == 1 && t_alive > 0 {
+        if let Some(idx) = alive_side.iter().position(|&s| s == Some(Side::Ct)) {
+            *ct_clutch = Some((idx, t_alive.min(5)));
         }
     }
-    if t_clutch.is_none() && t_alive.len() == 1 && !ct_alive.is_empty() {
-        if let Some(only_t) = t_alive.iter().next() {
-            *t_clutch = Some((only_t.clone(), ct_alive.len().min(5) as u8));
+    if t_clutch.is_none() && t_alive == 1 && ct_alive > 0 {
+        if let Some(idx) = alive_side.iter().position(|&s| s == Some(Side::T)) {
+            *t_clutch = Some((idx, ct_alive.min(5)));
         }
     }
 }
 
 fn resolve_clutch(
-    clutch: Option<(String, u8)>,
+    clutch: Option<(usize, u8)>,
     side: Side,
     winner_side: Side,
-    players: &mut HashMap<String, PlayerAccum>,
-    round_state: &mut HashMap<String, RoundPlayerState>,
+    accums: &mut [PlayerAccum],
 ) {
-    let Some((pid, opp_count)) = clutch else {
+    let Some((idx, opp_count)) = clutch else {
         return;
     };
-    let Some(acc) = players.get_mut(&pid) else {
-        return;
-    };
+    let acc = &mut accums[idx];
     acc.clutches.attempts += 1;
     if winner_side == side {
         match opp_count {
@@ -1033,12 +1068,10 @@ fn resolve_clutch(
             4 => acc.clutches.v4 += 1,
             _ => acc.clutches.v5 += 1,
         }
-        if let Some(st) = round_state.get_mut(&pid) {
-            st.clutch_won_vs = Some(opp_count);
-        }
     }
 }
 
+#[inline]
 fn record_multi_kill(mk: &mut MultiKills, kills_in_round: u32) {
     match kills_in_round {
         0 | 1 => {}
@@ -1047,35 +1080,6 @@ fn record_multi_kill(mk: &mut MultiKills, kills_in_round: u32) {
         4 => mk.k4 += 1,
         _ => mk.k5 += 1,
     }
-}
-
-fn format_round_swing_summary(st: &RoundPlayerState, side: Side) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    match st.kills {
-        0 => {}
-        1 => parts.push("1K".to_string()),
-        2 => parts.push("2K".to_string()),
-        3 => parts.push("3K".to_string()),
-        4 => parts.push("4K".to_string()),
-        _ => parts.push("Ace (5K)".to_string()),
-    }
-    if let Some(n) = st.clutch_won_vs {
-        parts.push(format!("1v{} clutch", n));
-    } else if st.got_opening {
-        parts.push("opening kill".to_string());
-    }
-    if st.defused_bomb {
-        parts.push("bomb defuse".to_string());
-    } else if st.planted_bomb {
-        parts.push("bomb plant".to_string());
-    }
-    if parts.is_empty() {
-        return match side {
-            Side::Ct => "CT hold".to_string(),
-            Side::T => "T impact".to_string(),
-        };
-    }
-    parts.join(" · ")
 }
 
 fn finalize_player_stats(acc: PlayerAccum) -> PlayerStats {
@@ -1203,70 +1207,7 @@ fn finalize_player_stats(acc: PlayerAccum) -> PlayerStats {
     }
 }
 
-fn to_highlight(p: &PlayerStats) -> PlayerHighlight {
-    PlayerHighlight {
-        steam_id: p.steam_id.clone(),
-        name: p.name.clone(),
-        team: p.team,
-        rating: p.rating,
-        round_swing_percent: p.round_swing_percent,
-        adr: p.adr,
-    }
-}
-
-fn empty_highlight() -> PlayerHighlight {
-    PlayerHighlight {
-        steam_id: String::new(),
-        name: String::new(),
-        team: TeamId::A,
-        rating: 0.0,
-        round_swing_percent: 0.0,
-        adr: 0.0,
-    }
-}
-
-fn build_highlights(
-    players: &[PlayerStats],
-    biggest_swing_round: Option<BiggestSwingRound>,
-) -> MatchHighlights {
-    let match_mvp = players
-        .iter()
-        .max_by(|a, b| {
-            cmp_f64_asc(a.rating, b.rating)
-                .then_with(|| cmp_f64_asc(a.round_swing_percent, b.round_swing_percent))
-        })
-        .map(to_highlight)
-        .unwrap_or_else(empty_highlight);
-
-    let highest_swing_player = players
-        .iter()
-        .max_by(|a, b| {
-            cmp_f64_asc(a.round_swing_percent, b.round_swing_percent)
-                .then_with(|| cmp_f64_asc(a.rating, b.rating))
-        })
-        .map(to_highlight)
-        .unwrap_or_else(empty_highlight);
-
-    let highest_adr_player = players
-        .iter()
-        .max_by(|a, b| {
-            cmp_f64_asc(a.adr, b.adr).then_with(|| cmp_f64_asc(a.rating, b.rating))
-        })
-        .map(to_highlight)
-        .unwrap_or_else(empty_highlight);
-
-    MatchHighlights {
-        match_mvp,
-        highest_swing_player,
-        highest_adr_player,
-        biggest_swing_round,
-    }
-}
-
-fn cmp_f64_asc(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
-}
-
+#[inline]
 fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }

@@ -1,30 +1,47 @@
-//! HTTP route handlers for API endpoints and embedded static asset fallbacks.
+//! HTTP route handlers for API endpoints, Match Library, live SSE events, and static fallbacks.
 
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{FromRequest, Multipart, Request, State};
+use axum::extract::{FromRequest, Multipart, Path, Request, State};
+use axum::http::header::HeaderName;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
+use futures_core::Stream;
 use http_body_util::BodyExt;
 use serde::Serialize;
-use tracing::{error, info};
+use tokio::sync::{broadcast, mpsc};
+use tracing::{error, info, warn};
 
 use crate::error::ApiError;
+use crate::sha256::sha256_hex;
+use crate::store::{normalize_source, MatchStore, MatchSummary};
 
-/// Shared server configuration state passed to handlers.
-#[derive(Debug, Clone, Copy)]
+/// Shared server runtime state passed to HTTP handlers.
+#[derive(Debug, Clone)]
 pub struct AppState {
     pub max_upload_bytes: usize,
+    pub store: MatchStore,
+    pub watch_dirs: Arc<Vec<String>>,
 }
 
 /// Extra allowance for multipart form boundaries and headers when pre-checking `Content-Length`.
 const MULTIPART_HEADER_OVERHEAD_BYTES: usize = 1024 * 1024;
 /// Upper bound for eager buffer pre-allocation from untrusted `Content-Length` headers.
 const MAX_EAGER_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
+/// Keep-alive ping interval for SSE clients.
+const SSE_KEEP_ALIVE_SECS: u64 = 15;
+
+static X_MATCH_ID: HeaderName = HeaderName::from_static("x-match-id");
+static X_CACHE: HeaderName = HeaderName::from_static("x-cache");
+static X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
 static SAMPLE_MATCH_JSON: OnceLock<Bytes> = OnceLock::new();
 
@@ -47,21 +64,28 @@ fn cached_sample_json() -> &'static Bytes {
 }
 
 #[derive(Debug, Serialize)]
-struct HealthResponse {
+#[serde(rename_all = "camelCase")]
+struct HealthResponse<'a> {
     status: &'static str,
     version: &'static str,
+    auto_watch: bool,
+    watch_dirs: &'a [String],
 }
 
-/// `GET /api/health`
-pub async fn health() -> impl IntoResponse {
+/// `GET /api/health` and `GET /api/status`
+pub async fn health(State(state): State<AppState>) -> Response {
+    let watch_dirs = state.watch_dirs.as_slice();
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(HealthResponse {
             status: "ok",
             version: env!("CARGO_PKG_VERSION"),
+            auto_watch: !watch_dirs.is_empty(),
+            watch_dirs,
         }),
     )
+        .into_response()
 }
 
 /// `GET /api/sample`
@@ -83,15 +107,216 @@ pub async fn sample() -> impl IntoResponse {
     )
 }
 
+#[derive(Debug, Serialize)]
+struct MatchListResponse {
+    matches: Vec<MatchSummary>,
+}
+
+/// `GET /api/matches` -> `{ "matches": [ MatchSummary, ... ] }` (newest first).
+pub async fn list_matches(State(state): State<AppState>) -> impl IntoResponse {
+    let matches = state.store.list();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(MatchListResponse { matches }),
+    )
+}
+
+/// `GET /api/matches/{id}` -> full `MatchAnalysis` JSON or 404.
+pub async fn get_match(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let store = state.store.clone();
+    let id_lookup = id.clone();
+
+    let payload = tokio::task::spawn_blocking(move || store.get_json_bytes(&id_lookup))
+        .await
+        .map_err(|join_err| {
+            error!(error = %join_err, "match lookup worker task failed");
+            ApiError::Internal("Internal error while loading match.".to_string())
+        })?
+        .map_err(|io_err| {
+            error!(id = %id, error = %io_err, "failed reading stored match");
+            ApiError::Internal("Failed to read stored match.".to_string())
+        })?;
+
+    let Some(bytes) = payload else {
+        return Err(ApiError::NotFound("Match not found.".to_string()));
+    };
+
+    let mut response = (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response();
+
+    if let Ok(val) = HeaderValue::from_str(&id) {
+        response.headers_mut().insert(X_MATCH_ID.clone(), val);
+    }
+
+    Ok(response)
+}
+
+/// `DELETE /api/matches/{id}` -> `204 No Content` or `404`.
+pub async fn delete_match(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let store = state.store.clone();
+    let id_delete = id.clone();
+
+    let deleted = tokio::task::spawn_blocking(move || store.delete(&id_delete))
+        .await
+        .map_err(|join_err| {
+            error!(error = %join_err, "match delete worker task failed");
+            ApiError::Internal("Internal error while deleting match.".to_string())
+        })?
+        .map_err(|io_err| {
+            error!(id = %id, error = %io_err, "failed deleting stored match");
+            ApiError::Internal("Failed to delete stored match.".to_string())
+        })?;
+
+    if !deleted {
+        return Err(ApiError::NotFound("Match not found.".to_string()));
+    }
+
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+    )
+        .into_response())
+}
+
+#[derive(Debug, Serialize)]
+struct MatchExistsResponse {
+    exists: bool,
+    id: Option<String>,
+}
+
+/// `GET /api/matches/exists/{sha256}` -> `{ "exists": bool, "id": Option<String> }`.
+pub async fn match_exists(
+    State(state): State<AppState>,
+    Path(sha256): Path<String>,
+) -> impl IntoResponse {
+    let id = state.store.find_id_by_sha256(&sha256);
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(MatchExistsResponse {
+            exists: id.is_some(),
+            id,
+        }),
+    )
+}
+
+/// Lightweight stream bridging `broadcast::Receiver<MatchSummary>` to Axum SSE events.
+struct SseEventStream {
+    rx: mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for SseEventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// `GET /api/events` -> Server-Sent Events emitting `"new_match"` JSON payloads + keep-alive pings.
+pub async fn events(State(state): State<AppState>) -> impl IntoResponse {
+    let mut broadcast_rx = state.store.subscribe();
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                msg = broadcast_rx.recv() => {
+                    match msg {
+                        Ok(summary) => {
+                            match Event::default().event("new_match").json_data(&summary) {
+                                Ok(event) => {
+                                    if tx.send(Ok(event)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "failed serializing SSE new_match event");
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "SSE client lagged behind match event stream");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let sse = Sse::new(SseEventStream { rx }).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(SSE_KEEP_ALIVE_SECS))
+            .text("ping"),
+    );
+
+    (
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (X_ACCEL_BUFFERING.clone(), HeaderValue::from_static("no")),
+        ],
+        sse,
+    )
+}
+
+enum AnalyzeTaskOutcome {
+    CacheHit {
+        id: String,
+        filename: String,
+        map_name: String,
+        payload: Bytes,
+    },
+    Analyzed {
+        id: String,
+        filename: String,
+        map_name: String,
+        total_rounds: u32,
+        file_size_bytes: u64,
+        parse_time_ms: u64,
+        payload: Bytes,
+    },
+}
+
 /// `POST /api/analyze`
 ///
 /// Supports both:
 /// - `multipart/form-data` with file field `"demo"`
 /// - raw `application/octet-stream` (or raw binary body) with optional `X-Filename` header
+///
+/// Computes SHA-256 of uploaded bytes; if already stored in [`MatchStore`], returns the cached
+/// `MatchAnalysis` immediately. Otherwise parses, analyzes, persists (using `X-Source` header
+/// `"auto"` or `"upload"`), broadcasts an SSE `"new_match"` event, and returns `MatchAnalysis`
+/// with the `X-Match-Id` header.
 pub async fn analyze(
     State(state): State<AppState>,
     req: Request<Body>,
 ) -> Result<Response, ApiError> {
+    let source = req
+        .headers()
+        .get("x-source")
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_source)
+        .unwrap_or("upload");
+
     let is_multipart = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -118,8 +343,26 @@ pub async fn analyze(
     let file_size_bytes = demo_bytes.len() as u64;
     let started = Instant::now();
     let filename_for_task = filename.clone();
+    let store = state.store.clone();
 
-    let result = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || -> Result<AnalyzeTaskOutcome, ApiError> {
+        let sha256 = sha256_hex(&demo_bytes);
+
+        match store.get_by_sha256_json_bytes(&sha256) {
+            Ok(Some((summary, payload))) => {
+                return Ok(AnalyzeTaskOutcome::CacheHit {
+                    id: summary.id,
+                    filename: summary.filename,
+                    map_name: summary.map_name,
+                    payload,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(error = %err, "match cache lookup failed; falling back to parse");
+            }
+        }
+
         let parsed = cs2_parser::parse_demo_bytes(&demo_bytes, &filename_for_task)?;
         let mut analysis = cs2_analytics::analyze_match(&parsed);
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -133,31 +376,85 @@ pub async fn analyze(
         }
         analysis.match_info.is_sample = false;
 
-        Ok::<_, cs2_parser::ParseError>(analysis)
+        let (summary, payload, _) = store.insert(&sha256, &analysis, source).map_err(|err| {
+            error!(error = %err, "failed storing analyzed match");
+            ApiError::Internal("Failed to store analyzed match.".to_string())
+        })?;
+
+        Ok(AnalyzeTaskOutcome::Analyzed {
+            id: summary.id,
+            filename: analysis.match_info.filename,
+            map_name: analysis.match_info.map_name,
+            total_rounds: analysis.match_info.total_rounds,
+            file_size_bytes: analysis.match_info.file_size_bytes,
+            parse_time_ms: analysis.match_info.parse_time_ms,
+            payload,
+        })
     })
     .await
     .map_err(|join_err| {
         error!(error = %join_err, "demo analysis worker task failed");
         ApiError::Internal("Internal error while analyzing demo file.".to_string())
-    })?;
+    })??;
 
-    let analysis = result.map_err(ApiError::from)?;
+    let (match_id, cache_status, payload) = match outcome {
+        AnalyzeTaskOutcome::CacheHit {
+            id,
+            filename,
+            map_name,
+            payload,
+        } => {
+            info!(
+                match_id = %id,
+                filename = %filename,
+                map = %map_name,
+                source,
+                "served cached CS2 demo analysis by SHA-256"
+            );
+            (id, "hit", payload)
+        }
+        AnalyzeTaskOutcome::Analyzed {
+            id,
+            filename,
+            map_name,
+            total_rounds,
+            file_size_bytes,
+            parse_time_ms,
+            payload,
+        } => {
+            info!(
+                match_id = %id,
+                filename = %filename,
+                map = %map_name,
+                rounds = total_rounds,
+                file_size_bytes,
+                parse_time_ms,
+                source,
+                "analyzed CS2 demo"
+            );
+            (id, "miss", payload)
+        }
+    };
 
-    info!(
-        filename = %analysis.match_info.filename,
-        map = %analysis.match_info.map_name,
-        rounds = analysis.match_info.total_rounds,
-        file_size_bytes = analysis.match_info.file_size_bytes,
-        parse_time_ms = analysis.match_info.parse_time_ms,
-        "analyzed CS2 demo"
-    );
-
-    Ok((
+    let mut response = (
         StatusCode::OK,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(analysis),
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (X_CACHE.clone(), HeaderValue::from_static(cache_status)),
+        ],
+        payload,
     )
-        .into_response())
+        .into_response();
+
+    if let Ok(val) = HeaderValue::from_str(&match_id) {
+        response.headers_mut().insert(X_MATCH_ID.clone(), val);
+    }
+
+    Ok(response)
 }
 
 async fn extract_multipart_demo(

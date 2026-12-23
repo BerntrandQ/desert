@@ -121,6 +121,38 @@ pub struct ParsedKill {
     pub thru_smoke: bool,
 }
 
+/// Normalized CS2 hitgroup (`HitGroup_t`) for enemy damage events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Hitgroup {
+    #[default]
+    Generic,
+    Head,
+    Chest,
+    Stomach,
+    LeftArm,
+    RightArm,
+    LeftLeg,
+    RightLeg,
+    Neck,
+}
+
+impl Hitgroup {
+    /// Returns `true` if the hit landed on the head or neck hitbox.
+    pub fn is_head(self) -> bool {
+        matches!(self, Hitgroup::Head | Hitgroup::Neck)
+    }
+
+    /// Returns `true` if the hit landed on either arm.
+    pub fn is_arm(self) -> bool {
+        matches!(self, Hitgroup::LeftArm | Hitgroup::RightArm)
+    }
+
+    /// Returns `true` if the hit landed on either leg.
+    pub fn is_leg(self) -> bool {
+        matches!(self, Hitgroup::LeftLeg | Hitgroup::RightLeg)
+    }
+}
+
 /// Normalized enemy damage event within a competitive round.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedDamage {
@@ -134,6 +166,35 @@ pub struct ParsedDamage {
     /// Effective health damage dealt (capped to the victim's remaining HP).
     pub dmg_health: i32,
     pub weapon: String,
+    pub hitgroup: Hitgroup,
+}
+
+/// Normalized weapon fire event within a competitive round for aim telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedShot {
+    pub tick: i32,
+    /// Seconds elapsed since round freeze-time ended.
+    pub time_seconds: f64,
+    pub player_steam_id: String,
+    pub player_side: Side,
+    pub weapon: String,
+    /// Shooter's horizontal 2D movement speed (`sqrt(vx^2 + vy^2)`) in Hammer units/sec
+    /// at the shot tick, extracted from `CCSPlayerPawn.m_vecVelocity` when available.
+    pub velocity_2d: Option<f32>,
+    /// Whether the shooter was standing on the ground (`FL_ONGROUND`) at the shot tick.
+    pub on_ground: Option<bool>,
+}
+
+/// Rising-edge enemy spotting event (`m_entitySpottedState.m_bSpottedByMask`)
+/// recording when `spotter_steam_id` newly spots `spotted_steam_id` while both
+/// are alive on opposing sides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedSpottedEvent {
+    pub tick: i32,
+    /// Seconds elapsed since round freeze-time ended.
+    pub time_seconds: f64,
+    pub spotter_steam_id: String,
+    pub spotted_steam_id: String,
 }
 
 /// Normalized flashbang blind event within a competitive round.
@@ -168,7 +229,7 @@ pub struct ParsedBombEvent {
     pub site: Option<String>,
 }
 
-/// Normalized competitive round with all combat, flash, bomb, and economy data.
+/// Normalized competitive round with all combat, aim, flash, bomb, and economy data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedRound {
     pub round_number: u32,
@@ -184,6 +245,8 @@ pub struct ParsedRound {
     pub t_equip_value: u32,
     pub kills: Vec<ParsedKill>,
     pub damages: Vec<ParsedDamage>,
+    pub shots: Vec<ParsedShot>,
+    pub spotted_events: Vec<ParsedSpottedEvent>,
     pub flashes: Vec<ParsedFlash>,
     pub bomb_events: Vec<ParsedBombEvent>,
 }
@@ -193,6 +256,7 @@ pub struct ParsedRound {
 pub struct ParsedMatch {
     pub filename: String,
     pub map_name: String,
+    /// Internal demo tickrate retained for accurate tick-to-seconds/ms conversions.
     pub tickrate: f64,
     pub duration_seconds: f64,
     pub file_size_bytes: u64,
@@ -205,7 +269,7 @@ pub struct ParsedMatch {
 }
 
 // ============================================================================
-// API Output Types (shared JSON contract with `@analytics` and `@frontend`)
+// API Output Types (shared JSON contract with `@analytics-opt` and `@frontend-ui`)
 // ============================================================================
 
 /// Complete analyzed match payload returned by the backend API.
@@ -214,8 +278,8 @@ pub struct ParsedMatch {
 pub struct MatchAnalysis {
     pub match_info: MatchInfo,
     pub players: Vec<PlayerStats>,
+    pub aim_stats: Vec<PlayerAimStats>,
     pub rounds: Vec<RoundAnalysis>,
-    pub highlights: MatchHighlights,
 }
 
 /// High-level match metadata and team scorelines.
@@ -224,7 +288,6 @@ pub struct MatchAnalysis {
 pub struct MatchInfo {
     pub filename: String,
     pub map_name: String,
-    pub tickrate: f64,
     pub total_rounds: u32,
     pub duration_seconds: f64,
     pub parse_time_ms: u64,
@@ -388,37 +451,51 @@ pub struct RoundSwingEvent {
     pub target_swing_percent: f64,
 }
 
-/// Standout match-level highlights surfaced in the overview UI.
+/// Per-player aim & mechanical accuracy telemetry aggregated across competitive rounds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MatchHighlights {
-    pub match_mvp: PlayerHighlight,
-    pub highest_swing_player: PlayerHighlight,
-    pub highest_adr_player: PlayerHighlight,
-    pub biggest_swing_round: Option<BiggestSwingRound>,
-}
-
-/// Compact player card data used for match highlight badges.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlayerHighlight {
+pub struct PlayerAimStats {
     pub steam_id: String,
     pub name: String,
     pub team: TeamId,
-    pub rating: f64,
-    pub round_swing_percent: f64,
-    pub adr: f64,
+    /// Total firearm shots fired during live competitive play (excludes knives & utility).
+    pub shots_fired: u32,
+    /// Firearm shots that landed enemy damage (unique firing ticks with enemy hit).
+    pub shots_hit: u32,
+    /// Overall shot accuracy percentage (`shots_hit / shots_fired * 100`).
+    pub accuracy_percent: f64,
+    /// Total landed firearm hits on the head or neck hitgroup.
+    pub head_hits: u32,
+    /// Head accuracy percentage (`head_hits / total_body_hits * 100`).
+    pub head_accuracy_percent: f64,
+    /// Headshot kill percentage (`headshot_kills / total_kills * 100`).
+    pub headshot_kill_percent: f64,
+    /// Average Time to Damage in milliseconds (spotted-to-first-damage in an engagement,
+    /// with extreme outliers filtered out). `None` when no qualifying engagements occurred.
+    pub avg_time_to_damage_ms: Option<f64>,
+    /// Average Time to Kill in milliseconds (first hit to fatal shot in an engagement).
+    /// `None` when the player recorded 0 firearm kills.
+    pub avg_time_to_kill_ms: Option<f64>,
+    /// Percentage of firearm shots fired while properly counter-strafed (low horizontal speed
+    /// within CS2's accurate movement threshold). `None` when velocity data is unavailable.
+    pub counter_strafe_percent: Option<f64>,
+    /// Percentage of engagement-opening / burst-opening shots that connect with an enemy.
+    pub first_bullet_accuracy_percent: f64,
+    /// Average effective enemy firearm damage dealt per shot fired.
+    pub avg_damage_per_shot: f64,
+    /// Landed firearm hit counts broken down by body region.
+    pub hitgroups: HitgroupBreakdown,
 }
 
-/// Single-round standout swing highlight.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Landed firearm hit counts broken down by body region.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BiggestSwingRound {
-    pub round_number: u32,
-    pub player_name: String,
-    pub steam_id: String,
-    pub swing_percent: f64,
-    pub summary: String,
+pub struct HitgroupBreakdown {
+    pub head: u32,
+    pub chest: u32,
+    pub stomach: u32,
+    pub arms: u32,
+    pub legs: u32,
 }
 
 #[cfg(test)]
@@ -431,7 +508,6 @@ mod tests {
             match_info: MatchInfo {
                 filename: "mirage.dem".into(),
                 map_name: "de_mirage".into(),
-                tickrate: 64.0,
                 total_rounds: 24,
                 duration_seconds: 2150.5,
                 parse_time_ms: 420,
@@ -513,6 +589,29 @@ mod tests {
                     side: Side::Ct,
                 }],
             }],
+            aim_stats: vec![PlayerAimStats {
+                steam_id: "76561198000000001".into(),
+                name: "s1mple".into(),
+                team: TeamId::A,
+                shots_fired: 320,
+                shots_hit: 96,
+                accuracy_percent: 30.0,
+                head_hits: 31,
+                head_accuracy_percent: 32.3,
+                headshot_kill_percent: 52.0,
+                avg_time_to_damage_ms: Some(512.4),
+                avg_time_to_kill_ms: Some(218.5),
+                counter_strafe_percent: Some(84.5),
+                first_bullet_accuracy_percent: 38.2,
+                avg_damage_per_shot: 6.9,
+                hitgroups: HitgroupBreakdown {
+                    head: 31,
+                    chest: 34,
+                    stomach: 18,
+                    arms: 9,
+                    legs: 4,
+                },
+            }],
             rounds: vec![RoundAnalysis {
                 round_number: 1,
                 winner: TeamId::A,
@@ -557,53 +656,38 @@ mod tests {
                     target_swing_percent: -18.0,
                 }],
             }],
-            highlights: MatchHighlights {
-                match_mvp: PlayerHighlight {
-                    steam_id: "76561198000000001".into(),
-                    name: "s1mple".into(),
-                    team: TeamId::A,
-                    rating: 1.42,
-                    round_swing_percent: 4.8,
-                    adr: 100.0,
-                },
-                highest_swing_player: PlayerHighlight {
-                    steam_id: "76561198000000001".into(),
-                    name: "s1mple".into(),
-                    team: TeamId::A,
-                    rating: 1.42,
-                    round_swing_percent: 4.8,
-                    adr: 100.0,
-                },
-                highest_adr_player: PlayerHighlight {
-                    steam_id: "76561198000000001".into(),
-                    name: "s1mple".into(),
-                    team: TeamId::A,
-                    rating: 1.42,
-                    round_swing_percent: 4.8,
-                    adr: 100.0,
-                },
-                biggest_swing_round: Some(BiggestSwingRound {
-                    round_number: 1,
-                    player_name: "s1mple".into(),
-                    steam_id: "76561198000000001".into(),
-                    swing_percent: 18.5,
-                    summary: "2K opening pistol hold".into(),
-                }),
-            },
         };
 
         let value = serde_json::to_value(&analysis).expect("serialize MatchAnalysis");
+        assert!(value["matchInfo"].get("tickrate").is_none());
+        assert!(value.get("highlights").is_none());
         assert_eq!(value["matchInfo"]["teamA"]["startingSide"], "CT");
         assert_eq!(value["matchInfo"]["teamB"]["startingSide"], "T");
         assert_eq!(value["players"][0]["team"], "A");
         assert_eq!(value["players"][0]["roundSwingPercent"], 4.8);
         assert_eq!(value["players"][0]["ratingBreakdown"]["roundSwingRating"], 1.5);
+        assert_eq!(value["aimStats"][0]["steamId"], "76561198000000001");
+        assert_eq!(value["aimStats"][0]["shotsFired"], 320);
+        assert_eq!(value["aimStats"][0]["shotsHit"], 96);
+        assert_eq!(value["aimStats"][0]["accuracyPercent"], 30.0);
+        assert_eq!(value["aimStats"][0]["headHits"], 31);
+        assert_eq!(value["aimStats"][0]["headAccuracyPercent"], 32.3);
+        assert_eq!(value["aimStats"][0]["headshotKillPercent"], 52.0);
+        assert_eq!(value["aimStats"][0]["avgTimeToDamageMs"], 512.4);
+        assert_eq!(value["aimStats"][0]["avgTimeToKillMs"], 218.5);
+        assert_eq!(value["aimStats"][0]["counterStrafePercent"], 84.5);
+        assert_eq!(value["aimStats"][0]["firstBulletAccuracyPercent"], 38.2);
+        assert_eq!(value["aimStats"][0]["avgDamagePerShot"], 6.9);
+        assert_eq!(value["aimStats"][0]["hitgroups"]["head"], 31);
+        assert_eq!(value["aimStats"][0]["hitgroups"]["chest"], 34);
+        assert_eq!(value["aimStats"][0]["hitgroups"]["stomach"], 18);
+        assert_eq!(value["aimStats"][0]["hitgroups"]["arms"], 9);
+        assert_eq!(value["aimStats"][0]["hitgroups"]["legs"], 4);
         assert_eq!(value["rounds"][0]["winner"], "A");
         assert_eq!(value["rounds"][0]["winnerSide"], "CT");
         assert_eq!(value["rounds"][0]["buyTypeCt"], "Pistol");
         assert_eq!(value["rounds"][0]["buyTypeT"], "Pistol");
         assert_eq!(value["rounds"][0]["events"][0]["ctWinProbAfter"], 0.68);
-        assert_eq!(value["highlights"]["matchMvp"]["steamId"], "76561198000000001");
 
         let roundtrip: MatchAnalysis =
             serde_json::from_value(value).expect("deserialize MatchAnalysis");

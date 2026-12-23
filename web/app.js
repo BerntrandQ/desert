@@ -1,29 +1,247 @@
 // ============================================================================
 // Desert — CS2 Demo Analyzer Frontend (ES2022 Vanilla JS)
-// Zero build step, matches exact camelCase MatchAnalysis API contract.
+// Zero build step, delegated events, dirty-tracked tab rendering, live SSE.
 // ============================================================================
 
 const THEME_STORAGE_KEY = 'desert-theme';
 
+// ============================================================================
+// 1. Column Specifications, Hitgroups & Plain-English Metric Tooltips
+// ============================================================================
+
+const SCOREBOARD_COLUMNS = [
+  {
+    key: 'name',
+    label: 'Player',
+    align: 'left',
+    defaultDir: 'asc',
+    tip: '',
+  },
+  {
+    key: 'rating',
+    label: 'Rating',
+    defaultDir: 'desc',
+    tip: 'Overall match rating where 1.00 is average. Combines kills, damage, survival, KAST, multi-kills, and round swing.',
+  },
+  {
+    key: 'swing',
+    label: 'Round Swing',
+    defaultDir: 'desc',
+    tip: 'Average shift in your team’s round win probability caused by your kills, deaths, and bomb plays.',
+  },
+  {
+    key: 'kills',
+    label: 'K–D',
+    defaultDir: 'desc',
+    tip: 'Total kills and deaths recorded across the match.',
+  },
+  {
+    key: 'kdDiff',
+    label: '+/-',
+    defaultDir: 'desc',
+    tip: 'Kill-to-death differential (kills minus deaths).',
+  },
+  {
+    key: 'adr',
+    label: 'ADR',
+    defaultDir: 'desc',
+    tip: 'Average Damage per Round dealt to opponents.',
+  },
+  {
+    key: 'kastPercent',
+    label: 'KAST',
+    defaultDir: 'desc',
+    tip: 'Percentage of rounds where the player earned a Kill, Assist, Survived, or was Traded.',
+  },
+  {
+    key: 'hsPercent',
+    label: 'HS%',
+    defaultDir: 'desc',
+    tip: 'Percentage of total kills finished with a headshot.',
+  },
+  {
+    key: 'openingDiff',
+    label: 'FK:FD',
+    defaultDir: 'desc',
+    tip: 'Opening duels: First Kills vs. First Deaths of each round.',
+  },
+  {
+    key: 'multiKills',
+    label: '2K+',
+    defaultDir: 'desc',
+    tip: 'Total rounds with two or more kills (2K, 3K, 4K, or Ace).',
+  },
+  {
+    key: 'clutchWins',
+    label: 'Clutches',
+    defaultDir: 'desc',
+    tip: 'Number of 1vX clutch situations won.',
+  },
+];
+
+const AIM_COLUMNS = [
+  {
+    key: 'name',
+    label: 'Player',
+    align: 'left',
+    defaultDir: 'asc',
+    tip: '',
+  },
+  {
+    key: 'avgTimeToDamageMs',
+    label: 'Time to Damage',
+    defaultDir: 'asc',
+    tip: 'Average reaction time (ms) from spotting an enemy to landing your first hit. Lower is faster.',
+  },
+  {
+    key: 'avgTimeToKillMs',
+    label: 'Time to Kill',
+    defaultDir: 'asc',
+    tip: 'Average time (ms) from your first hit on an enemy until finishing the kill. Lower is faster (0 ms = instant 1-tap).',
+  },
+  {
+    key: 'headAccuracyPercent',
+    label: 'Head Acc.',
+    defaultDir: 'desc',
+    tip: 'Percentage of landed firearm hits that connected with the head or neck.',
+  },
+  {
+    key: 'accuracyPercent',
+    label: 'Accuracy',
+    defaultDir: 'desc',
+    tip: 'Percentage of total firearm shots fired that hit an enemy.',
+  },
+  {
+    key: 'headshotKillPercent',
+    label: 'HS Kill %',
+    defaultDir: 'desc',
+    tip: 'Percentage of kills finished with a headshot.',
+  },
+  {
+    key: 'counterStrafePercent',
+    label: 'Counter-Strafe',
+    defaultDir: 'desc',
+    tip: 'Percentage of firearm shots fired at accurate low movement speed (properly counter-strafed).',
+  },
+  {
+    key: 'firstBulletAccuracyPercent',
+    label: '1st Bullet',
+    defaultDir: 'desc',
+    tip: 'Percentage of burst-opening shots that hit an enemy.',
+  },
+  {
+    key: 'avgDamagePerShot',
+    label: 'DMG / Shot',
+    defaultDir: 'desc',
+    tip: 'Average effective health damage dealt per firearm shot fired.',
+  },
+  {
+    key: 'hitgroupHead',
+    label: 'Hitgroup Breakdown',
+    defaultDir: 'desc',
+    tip: 'Distribution of landed firearm hits across Head, Chest, Stomach, Arms, and Legs. Hover any bar for exact percentages and hit counts.',
+  },
+];
+
+const HITGROUP_ZONES = [
+  { key: 'head', label: 'Head', cls: 'hg-head' },
+  { key: 'chest', label: 'Chest', cls: 'hg-chest' },
+  { key: 'stomach', label: 'Stomach', cls: 'hg-stomach' },
+  { key: 'arms', label: 'Arms', cls: 'hg-arms' },
+  { key: 'legs', label: 'Legs', cls: 'hg-legs' },
+];
+
+const MAP_DISPLAY_NAMES = {
+  de_mirage: 'Mirage',
+  de_inferno: 'Inferno',
+  de_dust2: 'Dust II',
+  de_nuke: 'Nuke',
+  de_overpass: 'Overpass',
+  de_ancient: 'Ancient',
+  de_anubis: 'Anubis',
+  de_vertigo: 'Vertigo',
+  de_train: 'Train',
+  de_cache: 'Cache',
+  de_cbble: 'Cobblestone',
+  cs_office: 'Office',
+  cs_italy: 'Italy',
+};
+
+// ============================================================================
+// 2. Application State & O(1) Lookup Caches
+// ============================================================================
+
 const state = {
   analysis: null,
+  currentMatchId: null, // ID of loaded saved match, or null for sample / transient
+  activeTab: 'scoreboard', // 'scoreboard' | 'aim' | 'rounds'
+
+  // Scoreboard controls
   sideFilter: 'ALL', // 'ALL' | 'CT' | 'T'
   groupMode: 'teams', // 'teams' | 'combined'
   searchQuery: '',
   sortKey: 'rating',
   sortDir: 'desc',
+
+  // Aim Stats controls
+  aimGroupMode: 'teams', // 'teams' | 'combined'
+  aimSearchQuery: '',
+  aimSortKey: 'avgTimeToDamageMs',
+  aimSortDir: 'asc',
+
+  // Rounds & overlays state
   selectedRound: 1,
   activePlayerId: null,
+  matchesMenuOpen: false,
+  autoUploadOpen: false,
+
+  // Match library & server auto-watch state
+  savedMatches: [],
+  watchDirs: [],
+  eventSource: null,
+  toastMatchId: null,
+  toastTimer: null,
+
+  // Transient UI state
   isLoading: false,
   dragDepth: 0,
+
+  // Dirty flags for lazy tab rendering (zero unnecessary re-renders)
+  dirty: {
+    scoreboard: true,
+    aim: true,
+    rounds: true,
+  },
+
+  // Pre-indexed O(1) lookup tables populated on match load
+  playersById: new Map(),
+  aimById: new Map(),
+  roundsByNum: new Map(),
+  normalizedAimList: [],
+
+  // Cached interactive geometry for delegated hover handlers
+  currentTimelineCoords: [],
+  currentDrawerSwings: [],
 };
 
-// Cached DOM references
+// ============================================================================
+// 3. Cached DOM Registry
+// ============================================================================
+
 const dom = {};
 
 function cacheDom() {
   const ids = [
     'parse-status-badge',
+    'matches-menu-wrap',
+    'matches-menu-btn',
+    'matches-count-badge',
+    'matches-dropdown',
+    'matches-refresh-btn',
+    'matches-list',
+    'matches-sample-btn',
+    'auto-upload-btn',
+    'auto-watch-dot',
     'demo-file-input',
     'upload-demo-btn',
     'load-sample-btn',
@@ -35,16 +253,32 @@ function cacheDom() {
     'error-banner',
     'error-message',
     'error-dismiss-btn',
+    'sample-prompt-bar',
+    'sample-autoupload-cta',
+    'sample-upload-cta',
     'match-title',
+    'match-map-code',
     'team-score-row',
     'match-meta-row',
-    'highlights-strip',
+    'primary-tabs',
+    'tab-scoreboard',
+    'tab-aim',
+    'tab-rounds',
+    'tab-rounds-count',
+    'panel-scoreboard',
+    'panel-aim',
+    'panel-rounds',
     'scoreboard-context',
     'side-filter-group',
     'group-mode-toggle',
     'player-search-input',
     'scoreboard-thead',
     'scoreboard-tbody',
+    'aim-context',
+    'aim-group-toggle',
+    'aim-search-input',
+    'aim-thead',
+    'aim-tbody',
     'prev-round-btn',
     'next-round-btn',
     'round-strip',
@@ -52,7 +286,13 @@ function cacheDom() {
     'win-prob-chart',
     'ledger-count',
     'event-ledger',
-    'round-inspector-section',
+    'auto-upload-backdrop',
+    'auto-upload-modal',
+    'auto-upload-close-btn',
+    'auto-watch-status',
+    'cmd-auto-watch',
+    'cmd-watch-dir',
+    'cmd-desert-watch',
     'drawer-backdrop',
     'player-drawer',
     'drawer-close-btn',
@@ -63,29 +303,46 @@ function cacheDom() {
     'drawer-splits',
     'drawer-body',
     'drop-overlay',
+    'live-toast',
+    'live-toast-msg',
+    'live-toast-view-btn',
+    'live-toast-dismiss-btn',
     'floating-tooltip',
   ];
+
   for (const id of ids) {
     dom[id] = document.getElementById(id);
   }
 }
 
 // ============================================================================
-// Formatting & Defensive Normalization Helpers
+// 4. Cached Formatters & Defensive Normalization Helpers
 // ============================================================================
 
+const intFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+
+const ESC_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
 function esc(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
 }
 
 function num(value, fallback = 0) {
+  if (value === null || value === undefined || value === '') return fallback;
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function nullableNum(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
 }
 
 function normSide(side) {
@@ -97,6 +354,22 @@ function normProb(prob) {
   const p = num(prob, 0.5);
   const scaled = p > 1.001 ? p / 100 : p;
   return Math.max(0, Math.min(1, scaled));
+}
+
+function formatMapName(rawMap) {
+  const code = String(rawMap ?? '').trim();
+  if (!code) return { title: 'Unknown Map', code: '' };
+  const lower = code.toLowerCase();
+  if (MAP_DISPLAY_NAMES[lower]) {
+    return { title: MAP_DISPLAY_NAMES[lower], code };
+  }
+  const stripped = code.replace(/^(de|cs|ar|dz)_/i, '');
+  const title = stripped
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+  return { title: title || code, code: title.toLowerCase() !== lower ? code : '' };
 }
 
 function fmtSigned(val, decimals = 2, suffix = '') {
@@ -139,7 +412,33 @@ function fmtBytes(bytes) {
 }
 
 function fmtCurrency(val) {
-  return `$${Math.round(num(val, 0)).toLocaleString('en-US')}`;
+  return `$${intFmt.format(Math.round(num(val, 0)))}`;
+}
+
+function fmtMs(val) {
+  const n = nullableNum(val);
+  if (n === null || n < 0) return '—';
+  return `${Math.round(n)}<span class="aim-unit">ms</span>`;
+}
+
+function fmtPct(val, decimals = 1) {
+  const n = nullableNum(val);
+  if (n === null) return '—';
+  return `${n.toFixed(decimals)}%`;
+}
+
+function fmtRelativeTime(unixSeconds) {
+  const ts = num(unixSeconds, 0);
+  if (ts <= 0) return '';
+  // Accept both epoch seconds and milliseconds gracefully
+  const tsMs = ts > 1e12 ? ts : ts * 1000;
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 45) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const days = Math.floor(diffSec / 86400);
+  if (days < 30) return `${days}d ago`;
+  return new Date(tsMs).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 
 function ratingTier(rating) {
@@ -154,6 +453,14 @@ function swingClass(val) {
   if (n > 0.05) return 'pos';
   if (n < -0.05) return 'neg';
   return 'flat';
+}
+
+function msSpeedClass(val, fastThreshold, slowThreshold) {
+  const n = nullableNum(val);
+  if (n === null || n < 0) return '';
+  if (n <= fastThreshold) return 'fast';
+  if (n >= slowThreshold) return 'slow';
+  return '';
 }
 
 function normEndReason(reason) {
@@ -224,10 +531,6 @@ function totalMultiKills(player) {
   return num(mk.k2) + num(mk.k3) + num(mk.k4) + num(mk.k5);
 }
 
-// ============================================================================
-// Minimal Crisp Inline Icons (Outcome markers for Round Strip)
-// ============================================================================
-
 function outcomeIconSvg(reasonKey) {
   switch (reasonKey) {
     case 'defuse':
@@ -242,44 +545,88 @@ function outcomeIconSvg(reasonKey) {
 }
 
 // ============================================================================
-// Theme Management
+// 5. Aim Stats Normalizer (exact `PlayerAimStats` camelCase contract)
+// ============================================================================
+
+function normalizeAimEntry(raw, playerFallback) {
+  const hg = raw.hitgroups || {};
+  const head = num(hg.head, 0);
+  const chest = num(hg.chest, 0);
+  const stomach = num(hg.stomach, 0);
+  const arms = num(hg.arms, 0);
+  const legs = num(hg.legs, 0);
+  const hgTotal = head + chest + stomach + arms + legs;
+  const pctOf = (count) => (hgTotal > 0 ? (count / hgTotal) * 100 : 0);
+
+  return {
+    steamId: String(raw.steamId ?? playerFallback?.steamId ?? ''),
+    name: raw.name || playerFallback?.name || 'Player',
+    team: raw.team || playerFallback?.team || 'A',
+    shotsFired: num(raw.shotsFired, 0),
+    shotsHit: num(raw.shotsHit, 0),
+    headHits: num(raw.headHits, head),
+    accuracyPercent: nullableNum(raw.accuracyPercent),
+    headAccuracyPercent: nullableNum(raw.headAccuracyPercent),
+    headshotKillPercent: nullableNum(raw.headshotKillPercent),
+    avgTimeToDamageMs: nullableNum(raw.avgTimeToDamageMs),
+    avgTimeToKillMs: nullableNum(raw.avgTimeToKillMs),
+    counterStrafePercent: nullableNum(raw.counterStrafePercent),
+    firstBulletAccuracyPercent: nullableNum(raw.firstBulletAccuracyPercent),
+    avgDamagePerShot: nullableNum(raw.avgDamagePerShot),
+    hitgroups: {
+      head,
+      chest,
+      stomach,
+      arms,
+      legs,
+      total: hgTotal,
+      pct: {
+        head: pctOf(head),
+        chest: pctOf(chest),
+        stomach: pctOf(stomach),
+        arms: pctOf(arms),
+        legs: pctOf(legs),
+      },
+    },
+  };
+}
+
+// ============================================================================
+// 6. Theme, Loading, Error, Toast & Shared Tooltip Controllers
 // ============================================================================
 
 function applyTheme(theme) {
-  const mode = theme === 'light' ? 'light' : 'dark';
+  const mode = theme === 'dark' ? 'dark' : 'light';
   document.documentElement.setAttribute('data-theme', mode);
   try {
     localStorage.setItem(THEME_STORAGE_KEY, mode);
   } catch {
     // Ignore storage errors in restricted environments
   }
-  const isLight = mode === 'light';
-  dom['theme-icon-sun'].classList.toggle('hidden', !isLight);
-  dom['theme-icon-moon'].classList.toggle('hidden', isLight);
+
+  const isDark = mode === 'dark';
+  dom['theme-icon-sun'].classList.toggle('hidden', !isDark);
+  dom['theme-icon-moon'].classList.toggle('hidden', isDark);
   dom['theme-toggle-btn'].setAttribute(
     'aria-label',
-    isLight ? 'Switch to dark mode' : 'Switch to light mode'
+    isDark ? 'Switch to light mode' : 'Switch to dark mode'
   );
   dom['theme-toggle-btn'].setAttribute(
     'title',
-    isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode'
+    isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'
   );
 }
 
 function initTheme() {
-  let saved = 'dark';
+  let saved = 'light';
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
     if (stored === 'light' || stored === 'dark') saved = stored;
   } catch {
-    // Default to dark
+    // Default to approachable Light Mode
   }
   applyTheme(saved);
 }
-
-// ============================================================================
-// Loading & Error Feedback
-// ============================================================================
 
 function setLoading(active, label = 'Parsing demo…') {
   state.isLoading = active;
@@ -287,6 +634,7 @@ function setLoading(active, label = 'Parsing demo…') {
   dom['loading-bar'].classList.toggle('hidden', !active);
   dom['upload-demo-btn'].disabled = active;
   dom['load-sample-btn'].disabled = active;
+  if (dom['sample-upload-cta']) dom['sample-upload-cta'].disabled = active;
 }
 
 function showError(message) {
@@ -298,16 +646,32 @@ function hideError() {
   dom['error-banner'].classList.add('hidden');
 }
 
-// ============================================================================
-// Shared Floating Tooltip
-// ============================================================================
+function showLiveToast(message, matchId = null) {
+  if (state.toastTimer) {
+    clearTimeout(state.toastTimer);
+    state.toastTimer = null;
+  }
+  state.toastMatchId = matchId;
+  dom['live-toast-msg'].textContent = message;
+  dom['live-toast-view-btn'].classList.toggle('hidden', !matchId);
+  dom['live-toast'].classList.remove('hidden');
 
-function showTooltip(html, clientX, clientY) {
+  state.toastTimer = setTimeout(() => {
+    hideLiveToast();
+  }, 9000);
+}
+
+function hideLiveToast() {
+  if (state.toastTimer) {
+    clearTimeout(state.toastTimer);
+    state.toastTimer = null;
+  }
+  state.toastMatchId = null;
+  dom['live-toast'].classList.add('hidden');
+}
+
+function positionTooltip(clientX, clientY) {
   const tip = dom['floating-tooltip'];
-  tip.innerHTML = html;
-  tip.classList.add('visible');
-  tip.setAttribute('aria-hidden', 'false');
-
   const pad = 14;
   const rect = tip.getBoundingClientRect();
   let left = clientX + pad;
@@ -318,11 +682,26 @@ function showTooltip(html, clientX, clientY) {
   }
   if (left < 10) left = 10;
   if (top < 10) {
-    top = clientY + 16;
+    top = clientY + 18;
   }
 
   tip.style.left = `${left}px`;
   tip.style.top = `${top}px`;
+}
+
+function showTooltip(html, clientX, clientY) {
+  const tip = dom['floating-tooltip'];
+  tip.innerHTML = html;
+  tip.classList.add('visible');
+  tip.setAttribute('aria-hidden', 'false');
+  positionTooltip(clientX, clientY);
+}
+
+function moveTooltip(clientX, clientY) {
+  const tip = dom['floating-tooltip'];
+  if (tip.classList.contains('visible')) {
+    positionTooltip(clientX, clientY);
+  }
 }
 
 function hideTooltip() {
@@ -332,11 +711,12 @@ function hideTooltip() {
 }
 
 // ============================================================================
-// API Communication
+// 7. API Client, Match Library & Live SSE Subscription
 // ============================================================================
 
 async function fetchSampleMatch() {
   hideError();
+  closeMatchesMenu();
   setLoading(true, 'Loading sample match…');
   try {
     const res = await fetch('/api/sample', {
@@ -346,7 +726,7 @@ async function fetchSampleMatch() {
     if (!res.ok) {
       throw new Error(payload.error || `Failed to load sample match (HTTP ${res.status})`);
     }
-    loadMatchAnalysis(payload);
+    loadMatchAnalysis(payload, null);
   } catch (err) {
     showError(err instanceof Error ? err.message : 'Unable to reach demo analyzer backend.');
     dom['parse-status-badge'].textContent = 'Offline';
@@ -358,6 +738,7 @@ async function fetchSampleMatch() {
 async function analyzeDemoFile(file) {
   if (!file) return;
   hideError();
+  closeMatchesMenu();
 
   if (!file.name.toLowerCase().endsWith('.dem')) {
     showError(`"${file.name}" is not a .dem file. Please upload a Counter-Strike 2 Source 2 demo (.dem).`);
@@ -382,7 +763,9 @@ async function analyzeDemoFile(file) {
     if (!res.ok) {
       throw new Error(payload.error || `Failed to analyze demo (HTTP ${res.status})`);
     }
-    loadMatchAnalysis(payload);
+    const matchId = res.headers.get('X-Match-Id') || null;
+    loadMatchAnalysis(payload, matchId);
+    fetchSavedMatches();
   } catch (err) {
     showError(err instanceof Error ? err.message : 'Failed to parse demo file.');
   } finally {
@@ -391,64 +774,400 @@ async function analyzeDemoFile(file) {
   }
 }
 
-function loadMatchAnalysis(data) {
+async function fetchSavedMatches() {
+  try {
+    const res = await fetch('/api/matches', {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return;
+    const payload = await res.json().catch(() => ({}));
+    if (Array.isArray(payload.matches)) {
+      state.savedMatches = payload.matches;
+      renderMatchesList();
+    }
+  } catch {
+    // Non-fatal if endpoint is not yet available
+  }
+}
+
+async function loadSavedMatchById(matchId) {
+  if (!matchId) return;
+  hideError();
+  closeMatchesMenu();
+  setLoading(true, 'Loading match…');
+  try {
+    const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}`, {
+      headers: { Accept: 'application/json' },
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload.error || `Failed to load match (HTTP ${res.status})`);
+    }
+    loadMatchAnalysis(payload, matchId);
+  } catch (err) {
+    showError(err instanceof Error ? err.message : 'Unable to load saved match.');
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function deleteSavedMatchById(matchId) {
+  if (!matchId) return;
+  try {
+    const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok && res.status !== 204) {
+      throw new Error(`Failed to delete match (HTTP ${res.status})`);
+    }
+    state.savedMatches = state.savedMatches.filter((m) => m.id !== matchId);
+    if (state.currentMatchId === matchId) {
+      state.currentMatchId = null;
+    }
+    renderMatchesList();
+  } catch (err) {
+    showError(err instanceof Error ? err.message : 'Unable to remove match.');
+  }
+}
+
+async function fetchServerHealth() {
+  try {
+    const res = await fetch('/api/health', {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return;
+    const payload = await res.json().catch(() => ({}));
+    state.watchDirs = Array.isArray(payload.watchDirs) ? payload.watchDirs : [];
+    renderWatchStatus();
+  } catch {
+    // Non-fatal
+  }
+}
+
+function connectLiveEvents() {
+  if (typeof EventSource === 'undefined') return;
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+
+  try {
+    const es = new EventSource('/api/events');
+    state.eventSource = es;
+
+    es.addEventListener('new_match', (evt) => {
+      let summary = null;
+      try {
+        summary = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+      if (!summary || !summary.id) return;
+
+      // Deduplicate and prepend into savedMatches
+      state.savedMatches = [
+        summary,
+        ...state.savedMatches.filter((m) => m.id !== summary.id),
+      ];
+      renderMatchesList();
+
+      const { title: mapTitle } = formatMapName(summary.mapName);
+      const scoreText = `${num(summary.teamAScore)}–${num(summary.teamBScore)}`;
+      const isViewingSample = Boolean(state.analysis?.matchInfo?.isSample);
+
+      if (isViewingSample) {
+        loadSavedMatchById(summary.id);
+        showLiveToast(`New match loaded: ${mapTitle} (${scoreText})`, null);
+      } else if (state.currentMatchId !== summary.id) {
+        showLiveToast(`New match analyzed: ${mapTitle} (${scoreText})`, summary.id);
+      }
+    });
+
+    es.onerror = () => {
+      // EventSource automatically retries; keep failures silent so UX stays calm
+    };
+  } catch {
+    // Gracefully skip if SSE is unavailable
+  }
+}
+
+function hydrateLookups(data) {
+  state.playersById.clear();
+  state.aimById.clear();
+  state.roundsByNum.clear();
+
+  for (const p of data.players) {
+    state.playersById.set(String(p.steamId), p);
+  }
+
+  for (const r of data.rounds) {
+    state.roundsByNum.set(r.roundNumber, r);
+  }
+
+  const rawAim = Array.isArray(data.aimStats) ? data.aimStats : [];
+  state.normalizedAimList = rawAim.map((entry) => {
+    const fallback = state.playersById.get(String(entry.steamId));
+    const norm = normalizeAimEntry(entry, fallback);
+    state.aimById.set(norm.steamId, norm);
+    return norm;
+  });
+}
+
+function loadMatchAnalysis(data, matchId = null) {
   if (!data || !data.matchInfo || !Array.isArray(data.players) || !Array.isArray(data.rounds)) {
     showError('Received malformed MatchAnalysis response from server.');
     return;
   }
 
   state.analysis = data;
+  state.currentMatchId = matchId;
+  hydrateLookups(data);
   state.selectedRound = data.rounds.length > 0 ? data.rounds[0].roundNumber : 1;
   closePlayerDrawer();
 
-  // Default highlight round if available, or round 1
-  renderAll();
+  state.dirty.scoreboard = true;
+  state.dirty.aim = true;
+  state.dirty.rounds = true;
+
+  renderHeaderAndChrome();
+  renderMatchesList();
+  renderActiveTabIfDirty();
 }
 
 // ============================================================================
-// Top-level Render Orchestrator
+// 8. Matches Dropdown & Auto-Upload Modal Controllers
 // ============================================================================
 
-function renderAll() {
+function toggleMatchesMenu(forceState = null) {
+  const next = forceState === null ? !state.matchesMenuOpen : Boolean(forceState);
+  state.matchesMenuOpen = next;
+  dom['matches-dropdown'].classList.toggle('hidden', !next);
+  dom['matches-menu-btn'].setAttribute('aria-expanded', next ? 'true' : 'false');
+  if (next) {
+    fetchSavedMatches();
+  }
+}
+
+function closeMatchesMenu() {
+  if (state.matchesMenuOpen) toggleMatchesMenu(false);
+}
+
+function renderMatchesList() {
+  const matches = state.savedMatches;
+  const count = matches.length;
+
+  dom['matches-count-badge'].textContent = String(count);
+  dom['matches-count-badge'].classList.toggle('hidden', count === 0);
+
+  if (count === 0) {
+    dom['matches-list'].innerHTML = `
+      <div class="matches-empty">
+        No saved matches yet. Upload a <code>.dem</code> file or turn on Auto-Upload to build your library.
+      </div>
+    `;
+    return;
+  }
+
+  dom['matches-list'].innerHTML = matches
+    .map((m) => {
+      const { title: mapTitle } = formatMapName(m.mapName);
+      const isActive = state.currentMatchId && state.currentMatchId === m.id;
+      const isAuto = String(m.source || '').toLowerCase() === 'auto';
+      const relTime = fmtRelativeTime(m.uploadedAt);
+      const teamsText = `${m.teamAName || 'Team A'} vs ${m.teamBName || 'Team B'}`;
+
+      return `
+        <div class="match-item ${isActive ? 'active' : ''}" role="listitem">
+          <button class="match-item-main" type="button" data-match-id="${esc(m.id)}" title="${esc(m.filename || mapTitle)}">
+            <div class="match-item-top">
+              <span class="match-item-map">${esc(mapTitle)}</span>
+              <span class="match-item-score">${num(m.teamAScore)}–${num(m.teamBScore)}</span>
+            </div>
+            <div class="match-item-sub">
+              <span class="source-pill ${isAuto ? 'auto' : ''}">${isAuto ? 'Auto' : 'Upload'}</span>
+              <span>${esc(teamsText)}</span>
+              ${relTime ? `<span>· ${esc(relTime)}</span>` : ''}
+            </div>
+          </button>
+          <button class="match-item-delete" type="button" data-delete-match-id="${esc(m.id)}" aria-label="Remove ${esc(mapTitle)} match" title="Remove from library">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+            </svg>
+          </button>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderWatchStatus() {
+  const dirs = state.watchDirs;
+  const active = dirs.length > 0;
+  dom['auto-watch-dot'].classList.toggle('hidden', !active);
+
+  const origin = window.location.origin || 'http://127.0.0.1:3000';
+  dom['cmd-desert-watch'].textContent = `cargo run --release --bin desert-watch -- --server ${origin}`;
+
+  const box = dom['auto-watch-status'];
+  box.classList.toggle('active', active);
+
+  if (active) {
+    box.innerHTML = `
+      <div class="watch-status-head">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Server folder watching is active (${dirs.length} ${dirs.length === 1 ? 'folder' : 'folders'})</span>
+      </div>
+      <ul class="watch-dir-list">
+        ${dirs.map((d) => `<li>${esc(d)}</li>`).join('')}
+      </ul>
+    `;
+  } else {
+    box.innerHTML = `
+      <div class="watch-status-head">
+        <span>Server folder watching is currently off</span>
+      </div>
+      <div class="watch-status-sub">
+        Start the server with <code>AUTO_WATCH=1</code> or run <code>desert-watch</code> on your gaming PC using the commands below.
+      </div>
+    `;
+  }
+}
+
+function openAutoUploadModal() {
+  closeMatchesMenu();
+  state.autoUploadOpen = true;
+  renderWatchStatus();
+  fetchServerHealth();
+  dom['auto-upload-backdrop'].classList.add('open');
+  dom['auto-upload-backdrop'].setAttribute('aria-hidden', 'false');
+  dom['auto-upload-modal'].classList.add('open');
+  dom['auto-upload-modal'].setAttribute('aria-hidden', 'false');
+  dom['auto-upload-close-btn'].focus();
+}
+
+function closeAutoUploadModal() {
+  if (!state.autoUploadOpen) return;
+  state.autoUploadOpen = false;
+  dom['auto-upload-backdrop'].classList.remove('open');
+  dom['auto-upload-backdrop'].setAttribute('aria-hidden', 'true');
+  dom['auto-upload-modal'].classList.remove('open');
+  dom['auto-upload-modal'].setAttribute('aria-hidden', 'true');
+}
+
+async function copyCommandText(targetId, buttonEl) {
+  const codeEl = document.getElementById(targetId);
+  if (!codeEl) return;
+  const text = codeEl.textContent || '';
+
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    const orig = buttonEl.textContent;
+    buttonEl.textContent = 'Copied';
+    setTimeout(() => {
+      buttonEl.textContent = orig;
+    }, 1500);
+  } catch {
+    showError('Could not copy command to clipboard.');
+  }
+}
+
+// ============================================================================
+// 9. Primary View Tab Controller (Lazy / Dirty-Tracked)
+// ============================================================================
+
+function setActiveTab(tabName) {
+  if (!['scoreboard', 'aim', 'rounds'].includes(tabName)) return;
+  if (state.activeTab === tabName) return;
+
+  state.activeTab = tabName;
+  hideTooltip();
+
+  const tabMap = [
+    { key: 'scoreboard', btn: dom['tab-scoreboard'], panel: dom['panel-scoreboard'] },
+    { key: 'aim', btn: dom['tab-aim'], panel: dom['panel-aim'] },
+    { key: 'rounds', btn: dom['tab-rounds'], panel: dom['panel-rounds'] },
+  ];
+
+  for (const item of tabMap) {
+    const active = item.key === tabName;
+    item.btn.classList.toggle('active', active);
+    item.btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    item.panel.classList.toggle('hidden', !active);
+    item.panel.setAttribute('aria-hidden', active ? 'false' : 'true');
+  }
+
+  renderActiveTabIfDirty();
+}
+
+function renderActiveTabIfDirty() {
   if (!state.analysis) return;
-  renderStatusBadge();
-  renderMatchBanner();
-  renderHighlights();
-  renderScoreboard();
-  renderRoundStrip();
-  renderSelectedRound();
+
+  if (state.activeTab === 'scoreboard' && state.dirty.scoreboard) {
+    renderScoreboard();
+    state.dirty.scoreboard = false;
+  } else if (state.activeTab === 'aim' && state.dirty.aim) {
+    renderAimStats();
+    state.dirty.aim = false;
+  } else if (state.activeTab === 'rounds' && state.dirty.rounds) {
+    renderRoundStrip();
+    renderSelectedRound();
+    state.dirty.rounds = false;
+  }
 }
 
-function renderStatusBadge() {
+// ============================================================================
+// 10. Match Header & Chrome Renderers
+// ============================================================================
+
+function renderHeaderAndChrome() {
   const info = state.analysis.matchInfo;
+  const teamA = info.teamA || { name: 'Team A', score: 0, firstHalfScore: 0, secondHalfScore: 0, startingSide: 'CT' };
+  const teamB = info.teamB || { name: 'Team B', score: 0, firstHalfScore: 0, secondHalfScore: 0, startingSide: 'T' };
+
   if (info.isSample) {
     dom['parse-status-badge'].textContent = 'Sample Match';
-    dom['parse-status-badge'].title = 'Built-in sample MR12 competitive match';
+    dom['parse-status-badge'].title = 'Built-in sample competitive match';
+    dom['sample-prompt-bar'].classList.remove('hidden');
   } else {
     const sizeStr = fmtBytes(info.fileSizeBytes);
     const ms = Math.round(num(info.parseTimeMs, 0));
     dom['parse-status-badge'].textContent = `Parsed ${sizeStr} in ${ms} ms`;
     dom['parse-status-badge'].title = `${info.filename || 'demo.dem'} — ${sizeStr} parsed in ${ms} ms`;
+    dom['sample-prompt-bar'].classList.add('hidden');
   }
-}
 
-// ============================================================================
-// 1. Match Banner & 4-Item Inline Highlights Strip
-// ============================================================================
+  const roundCount = state.analysis.rounds.length || num(info.totalRounds);
+  dom['tab-rounds-count'].textContent = roundCount > 0 ? String(roundCount) : '';
 
-function renderMatchBanner() {
-  const info = state.analysis.matchInfo;
-  const teamA = info.teamA || { name: 'Team A', score: 0, firstHalfScore: 0, secondHalfScore: 0, startingSide: 'CT' };
-  const teamB = info.teamB || { name: 'Team B', score: 0, firstHalfScore: 0, secondHalfScore: 0, startingSide: 'T' };
-
-  const mapName = info.mapName || 'unknown_map';
-  document.title = `${mapName} (${teamA.score}–${teamB.score}) · Desert`;
+  const { title: mapTitle, code: mapCode } = formatMapName(info.mapName);
+  document.title = `${mapTitle} (${num(teamA.score)}–${num(teamB.score)}) · Desert`;
 
   dom['match-title'].innerHTML = `
-    <span class="map-name">${esc(mapName)}</span>
+    <span class="map-name">${esc(mapTitle)}</span>
     <span class="title-sep" aria-hidden="true">·</span>
     <span class="score-display">${num(teamA.score)} — ${num(teamB.score)}</span>
   `;
+
+  if (mapCode) {
+    dom['match-map-code'].textContent = mapCode;
+    dom['match-map-code'].classList.remove('hidden');
+  } else {
+    dom['match-map-code'].classList.add('hidden');
+  }
 
   const sideA = normSide(teamA.startingSide) || 'CT';
   const sideB = normSide(teamB.startingSide) || 'T';
@@ -469,107 +1188,21 @@ function renderMatchBanner() {
     </span>
   `;
 
-  dom['match-meta-row'].innerHTML = `
-    <span class="meta-item"><span class="meta-key">Rounds</span> <span class="meta-val">${num(info.totalRounds)}</span></span>
-    <span class="meta-item"><span class="meta-key">Duration</span> <span class="meta-val">${fmtDuration(info.durationSeconds)}</span></span>
-    <span class="meta-item"><span class="meta-key">Tickrate</span> <span class="meta-val">${Math.round(num(info.tickrate, 64))} Hz</span></span>
-    ${info.filename ? `<span class="meta-item"><span class="meta-key">File</span> <span class="meta-val">${esc(info.filename)}</span></span>` : ''}
-  `;
-}
-
-function renderHighlights() {
-  const h = state.analysis.highlights || {};
-  const mvp = h.matchMvp;
-  const topSwing = h.highestSwingPlayer;
-  const topAdr = h.highestAdrPlayer;
-  const bigRound = h.biggestSwingRound;
-
-  const cards = [];
-
-  if (mvp) {
-    cards.push(`
-      <button id="highlight-mvp-btn" class="highlight-cell" type="button" data-action="player" data-steam-id="${esc(mvp.steamId)}">
-        <div class="highlight-top">
-          <span class="highlight-kicker">Match MVP</span>
-          <span class="highlight-metric text-pos">${num(mvp.rating).toFixed(2)} Rating</span>
-        </div>
-        <div class="highlight-main">${esc(mvp.name)}</div>
-        <div class="highlight-sub mono">${esc(teamDisplayName(mvp.team))} · ${fmtSigned(mvp.roundSwingPercent, 2, '%')} Swing · ${num(mvp.adr).toFixed(1)} ADR</div>
-      </button>
-    `);
+  const metaParts = [
+    `<span class="meta-item"><span class="meta-key">Rounds</span> <span class="meta-val">${num(info.totalRounds, roundCount)}</span></span>`,
+    `<span class="meta-item"><span class="meta-key">Duration</span> <span class="meta-val">${fmtDuration(info.durationSeconds)}</span></span>`,
+  ];
+  if (info.filename) {
+    metaParts.push(`<span class="meta-item"><span class="meta-key">File</span> <span class="meta-val">${esc(info.filename)}</span></span>`);
   }
-
-  if (topSwing) {
-    const cls = swingClass(topSwing.roundSwingPercent);
-    cards.push(`
-      <button id="highlight-swing-btn" class="highlight-cell" type="button" data-action="player" data-steam-id="${esc(topSwing.steamId)}">
-        <div class="highlight-top">
-          <span class="highlight-kicker">Top Round Swing</span>
-          <span class="highlight-metric ${cls === 'pos' ? 'text-pos' : cls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(topSwing.roundSwingPercent, 2, '%')}</span>
-        </div>
-        <div class="highlight-main">${esc(topSwing.name)}</div>
-        <div class="highlight-sub mono">${esc(teamDisplayName(topSwing.team))} · ${num(topSwing.rating).toFixed(2)} Rating · ${num(topSwing.adr).toFixed(1)} ADR</div>
-      </button>
-    `);
-  }
-
-  if (topAdr) {
-    cards.push(`
-      <button id="highlight-adr-btn" class="highlight-cell" type="button" data-action="player" data-steam-id="${esc(topAdr.steamId)}">
-        <div class="highlight-top">
-          <span class="highlight-kicker">Highest ADR</span>
-          <span class="highlight-metric">${num(topAdr.adr).toFixed(1)} DMG/R</span>
-        </div>
-        <div class="highlight-main">${esc(topAdr.name)}</div>
-        <div class="highlight-sub mono">${esc(teamDisplayName(topAdr.team))} · ${num(topAdr.rating).toFixed(2)} Rating · ${fmtSigned(topAdr.roundSwingPercent, 2, '%')}</div>
-      </button>
-    `);
-  }
-
-  if (bigRound) {
-    const cls = swingClass(bigRound.swingPercent);
-    cards.push(`
-      <button id="highlight-round-btn" class="highlight-cell" type="button" data-action="round" data-round="${num(bigRound.roundNumber)}">
-        <div class="highlight-top">
-          <span class="highlight-kicker">Biggest Swing Round</span>
-          <span class="highlight-metric ${cls === 'pos' ? 'text-pos' : cls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(bigRound.swingPercent, 1, '%')}</span>
-        </div>
-        <div class="highlight-main">Round ${num(bigRound.roundNumber)} · ${esc(bigRound.playerName)}</div>
-        <div class="highlight-sub">${esc(bigRound.summary || 'Decisive round impact')}</div>
-      </button>
-    `);
-  } else {
-    cards.push(`
-      <div class="highlight-cell">
-        <div class="highlight-top"><span class="highlight-kicker">Biggest Swing Round</span></div>
-        <div class="highlight-main text-muted">—</div>
-        <div class="highlight-sub">No round swing recorded</div>
-      </div>
-    `);
-  }
-
-  dom['highlights-strip'].innerHTML = cards.join('');
+  dom['match-meta-row'].innerHTML = metaParts.join('');
 }
 
 // ============================================================================
-// 2. Interactive Scoreboard
+// 11. Scoreboard Renderer
 // ============================================================================
 
-const SCOREBOARD_COLUMNS = [
-  { key: 'name', label: 'Player', align: 'left' },
-  { key: 'rating', label: 'Rating' },
-  { key: 'swing', label: 'Round Swing' },
-  { key: 'kills', label: 'K–D' },
-  { key: 'kdDiff', label: '+/-' },
-  { key: 'adr', label: 'ADR' },
-  { key: 'kastPercent', label: 'KAST' },
-  { key: 'hsPercent', label: 'HS%' },
-  { key: 'openingDiff', label: 'FK:FD' },
-  { key: 'multiKills', label: '2K+' },
-  { key: 'clutchWins', label: 'Clutches' },
-];
-
-function getSortValue(player, key) {
+function getScoreboardSortValue(player, key) {
   const { rating, swing } = getPlayerMetricBySide(player);
   switch (key) {
     case 'name':
@@ -599,11 +1232,11 @@ function getSortValue(player, key) {
   }
 }
 
-function sortPlayers(list) {
+function sortScoreboardPlayers(list) {
   const mult = state.sortDir === 'asc' ? 1 : -1;
   return [...list].sort((a, b) => {
-    const va = getSortValue(a, state.sortKey);
-    const vb = getSortValue(b, state.sortKey);
+    const va = getScoreboardSortValue(a, state.sortKey);
+    const vb = getScoreboardSortValue(b, state.sortKey);
     if (typeof va === 'string' && typeof vb === 'string') {
       return va.localeCompare(vb) * mult;
     }
@@ -612,40 +1245,80 @@ function sortPlayers(list) {
   });
 }
 
+function buildSortableHeaderHtml(columns, activeSortKey, activeSortDir, sidePrefix = '') {
+  return `
+    <tr>
+      ${columns
+        .map((col) => {
+          const isSorted = activeSortKey === col.key;
+          const arrow = isSorted ? (activeSortDir === 'desc' ? '▼' : '▲') : '';
+          const ariaSort = isSorted ? (activeSortDir === 'desc' ? 'descending' : 'ascending') : 'none';
+          let label = col.label;
+          if (sidePrefix && (col.key === 'rating' || col.key === 'swing')) {
+            label = `${sidePrefix} ${col.label}`;
+          }
+          const tipAttr = col.tip
+            ? `data-tip-title="${esc(label)}" data-tip-body="${esc(col.tip)}"`
+            : '';
+          return `
+            <th scope="col" aria-sort="${ariaSort}">
+              <button
+                class="sort-btn ${isSorted ? 'sorted' : ''} ${col.tip ? 'has-tip' : ''}"
+                type="button"
+                data-sort="${col.key}"
+                ${tipAttr}
+              >
+                <span class="col-label">${esc(label)}</span>
+                ${arrow ? `<span class="sort-arrow" aria-hidden="true">${arrow}</span>` : ''}
+              </button>
+            </th>
+          `;
+        })
+        .join('')}
+    </tr>
+  `;
+}
+
+function buildTeamGroupRowHtml(teamCode, colSpan) {
+  const info = state.analysis.matchInfo;
+  const summary = teamCode === 'A' ? info.teamA : info.teamB;
+  const startSide = normSide(summary?.startingSide) || (teamCode === 'A' ? 'CT' : 'T');
+  const teamName = summary?.name || `Team ${teamCode}`;
+  const score = num(summary?.score);
+  const halfA = num(summary?.firstHalfScore);
+  const halfB = num(summary?.secondHalfScore);
+
+  return `
+    <tr class="team-group-row">
+      <td colspan="${colSpan}">
+        <div class="team-group-inner">
+          <span class="team-group-left">
+            <span class="side-tag ${startSide.toLowerCase()}">Start ${startSide}</span>
+            <span>${esc(teamName)}</span>
+          </span>
+          <span class="team-group-score">${score} <span class="team-halves">(${halfA}–${halfB})</span></span>
+        </div>
+      </td>
+    </tr>
+  `;
+}
+
 function renderScoreboard() {
   const players = state.analysis?.players || [];
-  const sideLabel =
-    state.sideFilter === 'CT' ? 'CT' : state.sideFilter === 'T' ? 'T' : '';
+  const sideLabel = state.sideFilter === 'CT' ? 'CT' : state.sideFilter === 'T' ? 'T' : '';
 
   dom['scoreboard-context'].textContent =
     state.sideFilter === 'ALL'
-      ? 'Click any player for 6-factor Rating breakdown & per-round swings'
+      ? 'Click any player for full Rating breakdown, aim profile & round swings'
       : `Showing ${sideLabel}-side Rating & Round Swing splits (full-match combat columns)`;
 
-  // Render sortable table header
-  dom['scoreboard-thead'].innerHTML = `
-    <tr>
-      ${SCOREBOARD_COLUMNS.map((col) => {
-        const isSorted = state.sortKey === col.key;
-        const arrow = isSorted ? (state.sortDir === 'desc' ? '▼' : '▲') : '';
-        const ariaSort = isSorted ? (state.sortDir === 'desc' ? 'descending' : 'ascending') : 'none';
-        let label = col.label;
-        if (sideLabel && (col.key === 'rating' || col.key === 'swing')) {
-          label = `${sideLabel} ${col.label}`;
-        }
-        return `
-          <th scope="col" aria-sort="${ariaSort}">
-            <button id="sort-col-${col.key}" class="sort-btn ${isSorted ? 'sorted' : ''}" type="button" data-sort="${col.key}">
-              <span>${esc(label)}</span>
-              ${arrow ? `<span class="sort-arrow" aria-hidden="true">${arrow}</span>` : ''}
-            </button>
-          </th>
-        `;
-      }).join('')}
-    </tr>
-  `;
+  dom['scoreboard-thead'].innerHTML = buildSortableHeaderHtml(
+    SCOREBOARD_COLUMNS,
+    state.sortKey,
+    state.sortDir,
+    sideLabel
+  );
 
-  // Filter by search
   const query = state.searchQuery.trim().toLowerCase();
   const filtered = query
     ? players.filter((p) => String(p.name || '').toLowerCase().includes(query))
@@ -662,7 +1335,6 @@ function renderScoreboard() {
     return;
   }
 
-  // Max absolute swing for balanced diverging bar scale (floor at 6% so tiny differences stay proportional)
   const maxAbsSwing = Math.max(
     6,
     ...players.map((p) => Math.abs(getPlayerMetricBySide(p).swing))
@@ -717,48 +1389,217 @@ function renderScoreboard() {
   };
 
   if (state.groupMode === 'teams') {
-    const info = state.analysis.matchInfo;
     const groups = [
-      { code: 'A', summary: info.teamA, players: sortPlayers(filtered.filter((p) => p.team === 'A')) },
-      { code: 'B', summary: info.teamB, players: sortPlayers(filtered.filter((p) => p.team === 'B')) },
+      { code: 'A', players: sortScoreboardPlayers(filtered.filter((p) => p.team === 'A')) },
+      { code: 'B', players: sortScoreboardPlayers(filtered.filter((p) => p.team === 'B')) },
     ].filter((g) => g.players.length > 0);
 
     dom['scoreboard-tbody'].innerHTML = groups
-      .map((g) => {
-        const startSide = normSide(g.summary?.startingSide) || (g.code === 'A' ? 'CT' : 'T');
-        const teamName = g.summary?.name || `Team ${g.code}`;
-        const score = num(g.summary?.score);
-        const halfA = num(g.summary?.firstHalfScore);
-        const halfB = num(g.summary?.secondHalfScore);
-        return `
-          <tr class="team-group-row">
-            <td colspan="${SCOREBOARD_COLUMNS.length}">
-              <div class="team-group-inner">
-                <span class="team-group-left">
-                  <span class="side-tag ${startSide.toLowerCase()}">Start ${startSide}</span>
-                  <span>${esc(teamName)}</span>
-                </span>
-                <span class="team-group-score">${score} <span class="team-halves">(${halfA}–${halfB})</span></span>
-              </div>
-            </td>
-          </tr>
-          ${g.players.map((p) => renderRow(p, false)).join('')}
-        `;
-      })
+      .map(
+        (g) =>
+          buildTeamGroupRowHtml(g.code, SCOREBOARD_COLUMNS.length) +
+          g.players.map((p) => renderRow(p, false)).join('')
+      )
       .join('');
   } else {
-    const sorted = sortPlayers(filtered);
-    dom['scoreboard-tbody'].innerHTML = sorted.map((p) => renderRow(p, true)).join('');
+    dom['scoreboard-tbody'].innerHTML = sortScoreboardPlayers(filtered)
+      .map((p) => renderRow(p, true))
+      .join('');
   }
 }
 
 // ============================================================================
-// 3. Round Strip, SVG Win Probability Chart & Event Ledger
+// 12. Aim Stats Tab Renderer
+// ============================================================================
+
+function getAimSortValue(entry, key) {
+  switch (key) {
+    case 'name':
+      return String(entry.name || '').toLowerCase();
+    case 'avgTimeToDamageMs':
+      return entry.avgTimeToDamageMs !== null && entry.avgTimeToDamageMs >= 0
+        ? entry.avgTimeToDamageMs
+        : null;
+    case 'avgTimeToKillMs':
+      return entry.avgTimeToKillMs !== null && entry.avgTimeToKillMs >= 0
+        ? entry.avgTimeToKillMs
+        : null;
+    case 'headAccuracyPercent':
+      return entry.headAccuracyPercent;
+    case 'accuracyPercent':
+      return entry.accuracyPercent;
+    case 'headshotKillPercent':
+      return entry.headshotKillPercent;
+    case 'counterStrafePercent':
+      return entry.counterStrafePercent;
+    case 'firstBulletAccuracyPercent':
+      return entry.firstBulletAccuracyPercent;
+    case 'avgDamagePerShot':
+      return entry.avgDamagePerShot;
+    case 'hitgroupHead':
+      return entry.hitgroups.total > 0 ? entry.hitgroups.pct.head : null;
+    default:
+      return entry.avgTimeToDamageMs;
+  }
+}
+
+function sortAimEntries(list) {
+  const mult = state.aimSortDir === 'asc' ? 1 : -1;
+  return [...list].sort((a, b) => {
+    const va = getAimSortValue(a, state.aimSortKey);
+    const vb = getAimSortValue(b, state.aimSortKey);
+
+    if (va === null && vb === null) return a.name.localeCompare(b.name);
+    if (va === null) return 1;
+    if (vb === null) return -1;
+
+    if (typeof va === 'string' && typeof vb === 'string') {
+      return va.localeCompare(vb) * mult;
+    }
+    if (va !== vb) return (va - vb) * mult;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function buildHitgroupBarHtml(entry, barClass = 'hitgroup-bar') {
+  const hg = entry.hitgroups;
+  if (hg.total <= 0) {
+    return `<span class="text-muted">No hits</span>`;
+  }
+
+  const segments = HITGROUP_ZONES.map((zone) => {
+    const pct = hg.pct[zone.key];
+    if (pct <= 0) return '';
+    return `<span class="hitgroup-seg ${zone.cls}" style="width:${pct.toFixed(1)}%"></span>`;
+  }).join('');
+
+  return `
+    <div class="hitgroup-cell">
+      <div class="${barClass}" data-hg-steam-id="${esc(entry.steamId)}" aria-label="Hitgroup distribution for ${esc(entry.name)}">
+        ${segments}
+      </div>
+      <span class="hitgroup-pct-label">${Math.round(hg.pct.head)}% Head</span>
+    </div>
+  `;
+}
+
+function buildHitgroupTooltipHtml(entry) {
+  const hg = entry.hitgroups;
+  const rows = HITGROUP_ZONES.map(
+    (z) => `
+      <div class="tt-hg-row">
+        <span class="tt-hg-left"><span class="hg-dot ${z.cls}"></span>${z.label}</span>
+        <span class="mono">${hg.pct[z.key].toFixed(1)}% <span class="text-muted">(${hg[z.key]})</span></span>
+      </div>
+    `
+  ).join('');
+
+  return `
+    <div class="tt-head">
+      <span>${esc(entry.name)} · Hit Zones</span>
+      <span class="mono text-muted">${hg.total} hits</span>
+    </div>
+    <div class="tt-hg-grid">${rows}</div>
+  `;
+}
+
+function renderAimStats() {
+  const list = state.normalizedAimList;
+  const hasFirstBullet = list.some((e) => e.firstBulletAccuracyPercent !== null);
+  const columns = hasFirstBullet
+    ? AIM_COLUMNS
+    : AIM_COLUMNS.filter((c) => c.key !== 'firstBulletAccuracyPercent');
+
+  dom['aim-thead'].innerHTML = buildSortableHeaderHtml(
+    columns,
+    state.aimSortKey,
+    state.aimSortDir
+  );
+
+  if (list.length === 0) {
+    dom['aim-tbody'].innerHTML = `
+      <tr>
+        <td colspan="${columns.length}" class="empty-table-msg">
+          Aim telemetry was not recorded for this match.
+        </td>
+      </tr>
+    `;
+    return;
+  }
+
+  const query = state.aimSearchQuery.trim().toLowerCase();
+  const filtered = query
+    ? list.filter((e) => String(e.name || '').toLowerCase().includes(query))
+    : list;
+
+  if (filtered.length === 0) {
+    dom['aim-tbody'].innerHTML = `
+      <tr>
+        <td colspan="${columns.length}" class="empty-table-msg">
+          No players match "${esc(state.aimSearchQuery)}".
+        </td>
+      </tr>
+    `;
+    return;
+  }
+
+  const renderRow = (entry, showTeamTag) => {
+    const ttdCls = msSpeedClass(entry.avgTimeToDamageMs, 510, 680);
+    const ttkCls = msSpeedClass(entry.avgTimeToKillMs, 260, 460);
+    const shotTitle = `${entry.shotsHit} hits / ${entry.shotsFired} shots fired`;
+    const headTitle = `${entry.headHits} head hits / ${entry.hitgroups.total} total hits`;
+
+    return `
+      <tr class="player-row" tabindex="0" data-steam-id="${esc(entry.steamId)}" aria-label="Inspect ${esc(entry.name)}">
+        <td>
+          <div class="player-cell">
+            <span class="player-name">${esc(entry.name)}</span>
+            ${showTeamTag ? `<span class="player-team-pill">${esc(teamDisplayName(entry.team))}</span>` : ''}
+          </div>
+        </td>
+        <td>
+          <span class="aim-ms-pill ${ttdCls}">${fmtMs(entry.avgTimeToDamageMs)}</span>
+        </td>
+        <td>
+          <span class="aim-ms-pill ${ttkCls}">${fmtMs(entry.avgTimeToKillMs)}</span>
+        </td>
+        <td class="val-strong" title="${esc(headTitle)}">${fmtPct(entry.headAccuracyPercent, 1)}</td>
+        <td title="${esc(shotTitle)}">${fmtPct(entry.accuracyPercent, 1)}</td>
+        <td>${fmtPct(entry.headshotKillPercent, 0)}</td>
+        <td>${fmtPct(entry.counterStrafePercent, 1)}</td>
+        ${hasFirstBullet ? `<td>${fmtPct(entry.firstBulletAccuracyPercent, 1)}</td>` : ''}
+        <td class="val-strong">${entry.avgDamagePerShot !== null ? entry.avgDamagePerShot.toFixed(1) : '—'}</td>
+        <td>${buildHitgroupBarHtml(entry)}</td>
+      </tr>
+    `;
+  };
+
+  if (state.aimGroupMode === 'teams') {
+    const groups = [
+      { code: 'A', entries: sortAimEntries(filtered.filter((e) => e.team === 'A')) },
+      { code: 'B', entries: sortAimEntries(filtered.filter((e) => e.team === 'B')) },
+    ].filter((g) => g.entries.length > 0);
+
+    dom['aim-tbody'].innerHTML = groups
+      .map(
+        (g) =>
+          buildTeamGroupRowHtml(g.code, columns.length) +
+          g.entries.map((e) => renderRow(e, false)).join('')
+      )
+      .join('');
+  } else {
+    dom['aim-tbody'].innerHTML = sortAimEntries(filtered)
+      .map((e) => renderRow(e, true))
+      .join('');
+  }
+}
+
+// ============================================================================
+// 13. Rounds Tab — Round Strip, Win Probability SVG & Event Ledger
 // ============================================================================
 
 function getSelectedRoundObj() {
-  const rounds = state.analysis?.rounds || [];
-  return rounds.find((r) => r.roundNumber === state.selectedRound) || rounds[0] || null;
+  return state.roundsByNum.get(state.selectedRound) || state.analysis?.rounds?.[0] || null;
 }
 
 function renderRoundStrip() {
@@ -769,8 +1610,7 @@ function renderRoundStrip() {
   }
 
   const parts = [];
-  for (let i = 0; i < rounds.length; i++) {
-    const r = rounds[i];
+  for (const r of rounds) {
     const side = normSide(r.winnerSide) || 'CT';
     const sideCls = side.toLowerCase();
     const reason = normEndReason(r.endReason);
@@ -814,18 +1654,38 @@ function renderRoundStrip() {
   dom['round-strip'].innerHTML = parts.join('');
 }
 
-function selectRound(roundNumber, scrollIntoView = false) {
-  const rounds = state.analysis?.rounds || [];
-  const exists = rounds.some((r) => r.roundNumber === roundNumber);
-  if (!exists) return;
+function selectRound(roundNumber, switchToTab = false) {
+  if (!state.roundsByNum.has(roundNumber)) return;
 
+  const prevRound = state.selectedRound;
   state.selectedRound = roundNumber;
-  renderRoundStrip();
-  renderSelectedRound();
 
-  if (scrollIntoView) {
-    dom['round-inspector-section'].scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (switchToTab && state.activeTab !== 'rounds') {
+    setActiveTab('rounds');
   }
+
+  if (state.dirty.rounds) {
+    renderRoundStrip();
+    renderSelectedRound();
+    state.dirty.rounds = false;
+    return;
+  }
+
+  if (prevRound !== roundNumber) {
+    const prevBtn = document.getElementById(`round-cell-${prevRound}`);
+    if (prevBtn) {
+      prevBtn.classList.remove('selected');
+      prevBtn.setAttribute('aria-selected', 'false');
+    }
+    const nextBtn = document.getElementById(`round-cell-${roundNumber}`);
+    if (nextBtn) {
+      nextBtn.classList.add('selected');
+      nextBtn.setAttribute('aria-selected', 'true');
+      nextBtn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  renderSelectedRound();
 }
 
 function renderSelectedRound() {
@@ -841,6 +1701,7 @@ function renderSelectedRound() {
     dom['win-prob-chart'].innerHTML = '';
     dom['event-ledger'].innerHTML = '';
     dom['ledger-count'].textContent = '0 events';
+    state.currentTimelineCoords = [];
     return;
   }
 
@@ -875,13 +1736,17 @@ function renderSelectedRound() {
         </span>
       </div>
 
-      ${r.mvpName ? `
+      ${
+        r.mvpName
+          ? `
         <button id="round-mvp-inspect-btn" class="round-mvp-btn" type="button" data-steam-id="${esc(r.mvpSteamId || '')}" title="Inspect Round MVP">
-          <span class="section-label">MVP</span>
+          <span class="section-label">Round MVP</span>
           <strong>${esc(r.mvpName)}</strong>
           <span class="mono ${mvpCls === 'pos' ? 'text-pos' : mvpCls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(mvpSwing, 1, '%')}</span>
         </button>
-      ` : ''}
+      `
+          : ''
+      }
     </div>
   `;
 
@@ -892,11 +1757,12 @@ function renderSelectedRound() {
 function renderWinProbChart(round) {
   const timeline = Array.isArray(round.winProbTimeline) ? round.winProbTimeline : [];
   if (timeline.length === 0) {
-    dom['win-prob-chart'].innerHTML = '<div class="empty-table-msg">No win-probability timeline points recorded for this round.</div>';
+    state.currentTimelineCoords = [];
+    dom['win-prob-chart'].innerHTML =
+      '<div class="empty-table-msg">No win-probability timeline points recorded for this round.</div>';
     return;
   }
 
-  // Normalize & ensure chronological ordering
   const points = timeline.map((pt, index) => ({
     index,
     t: Math.max(0, num(pt.timeSeconds, 0)),
@@ -906,7 +1772,7 @@ function renderWinProbChart(round) {
 
   const maxTime = Math.max(20, ...points.map((p) => p.t));
   const width = 620;
-  const height = 248;
+  const height = 256;
   const pad = { top: 18, right: 20, bottom: 30, left: 46 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
@@ -915,20 +1781,18 @@ function renderWinProbChart(round) {
   const yOf = (p) => pad.top + (1 - p) * plotH;
   const midY = yOf(0.5);
 
-  // Build crisp step-after polyline path (win prob holds until event, then steps)
   const coords = points.map((p) => ({ ...p, x: xOf(p.t), y: yOf(p.prob) }));
+  state.currentTimelineCoords = coords;
 
   let lineD = `M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
   for (let i = 1; i < coords.length; i++) {
     lineD += ` H ${coords[i].x.toFixed(1)} V ${coords[i].y.toFixed(1)}`;
   }
 
-  // Area polygon closed to the 50% midline so CT clip fills above 50% and T clip fills below 50%
   const lastX = coords[coords.length - 1].x.toFixed(1);
   const firstX = coords[0].x.toFixed(1);
   const areaD = `${lineD} L ${lastX} ${midY.toFixed(1)} L ${firstX} ${midY.toFixed(1)} Z`;
 
-  // X-axis ticks (5 clean evenly spaced ticks)
   const xTickCount = 5;
   const xTicks = [];
   for (let i = 0; i <= xTickCount; i++) {
@@ -936,7 +1800,6 @@ function renderWinProbChart(round) {
     xTicks.push({ x: xOf(tVal), label: fmtClock(tVal) });
   }
 
-  // Unique clip IDs per round to prevent stale SVG refs
   const clipCtId = `clip-ct-r${round.roundNumber}`;
   const clipTId = `clip-t-r${round.roundNumber}`;
 
@@ -948,7 +1811,7 @@ function renderWinProbChart(round) {
     { p: 0.0, label: '0%', cls: 'chart-axis-t' },
   ];
 
-  const svgHtml = `
+  dom['win-prob-chart'].innerHTML = `
     <svg class="win-prob-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="CT and T win probability chart for round ${round.roundNumber}">
       <defs>
         <clipPath id="${clipCtId}">
@@ -959,7 +1822,6 @@ function renderWinProbChart(round) {
         </clipPath>
       </defs>
 
-      <!-- Subtle horizontal reference hairlines -->
       ${yTicks
         .map((tk) => {
           const y = yOf(tk.p).toFixed(1);
@@ -977,18 +1839,14 @@ function renderWinProbChart(round) {
         })
         .join('')}
 
-      <!-- Side labels on right edge -->
       <text x="${pad.left + 6}" y="${pad.top + 11}" class="chart-axis-text chart-axis-ct">CT</text>
       <text x="${pad.left + 6}" y="${pad.top + plotH - 5}" class="chart-axis-text chart-axis-t">T</text>
 
-      <!-- Split CT (above 50%) and T (below 50%) area fills -->
       <path d="${areaD}" fill="var(--ct-bar)" clip-path="url(#${clipCtId})"></path>
       <path d="${areaD}" fill="var(--t-bar)" clip-path="url(#${clipTId})"></path>
 
-      <!-- Main step polyline -->
       <path d="${lineD}" fill="none" stroke="var(--text-primary)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path>
 
-      <!-- X-axis baseline & time ticks -->
       <line x1="${pad.left}" y1="${pad.top + plotH}" x2="${width - pad.right}" y2="${pad.top + plotH}" stroke="var(--border)" stroke-width="1"></line>
       ${xTicks
         .map(
@@ -999,16 +1857,15 @@ function renderWinProbChart(round) {
         )
         .join('')}
 
-      <!-- Interactive Event Nodes -->
       ${coords
         .map((pt, i) => {
           const isCtFav = pt.prob >= 0.5;
           const fill = isCtFav ? 'var(--ct)' : 'var(--t)';
           const isBomb = /plant|defus|explod/i.test(pt.label);
-          const radius = isBomb ? 5.2 : 4.1;
+          const radius = isBomb ? 5.2 : 4.2;
           return `
             <g class="chart-node-group" data-pt-index="${i}" data-pt-time="${pt.t.toFixed(2)}">
-              <circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="11" fill="transparent" class="chart-hit"></circle>
+              <circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="12" fill="transparent" class="chart-hit"></circle>
               <circle
                 cx="${pt.x.toFixed(1)}"
                 cy="${pt.y.toFixed(1)}"
@@ -1016,7 +1873,7 @@ function renderWinProbChart(round) {
                 data-base-r="${radius}"
                 fill="${fill}"
                 stroke="var(--bg-surface)"
-                stroke-width="1.8"
+                stroke-width="2"
                 class="chart-dot"
                 tabindex="0"
                 role="button"
@@ -1028,61 +1885,6 @@ function renderWinProbChart(round) {
         .join('')}
     </svg>
   `;
-
-  dom['win-prob-chart'].innerHTML = svgHtml;
-
-  // Bind interactive hover & focus tooltips on SVG nodes
-  const groups = dom['win-prob-chart'].querySelectorAll('.chart-node-group');
-  groups.forEach((g) => {
-    const idx = Number(g.dataset.ptIndex);
-    const pt = coords[idx];
-    const dot = g.querySelector('.chart-dot');
-
-    const handleEnter = (evt) => {
-      dot.classList.add('active');
-      dot.setAttribute('r', '6');
-      highlightLedgerByTime(pt.t);
-      const ctPct = Math.round(pt.prob * 100);
-      const tPct = 100 - ctPct;
-      const clientX = evt.clientX ?? g.getBoundingClientRect().left;
-      const clientY = evt.clientY ?? g.getBoundingClientRect().top;
-      showTooltip(
-        `
-          <div class="tt-head">
-            <span>${esc(pt.label)}</span>
-            <span class="mono text-muted">${fmtClock(pt.t)}</span>
-          </div>
-          <div class="tt-body mono">
-            <span style="color:var(--ct)">CT ${ctPct}%</span> · <span style="color:var(--t)">T ${tPct}%</span>
-          </div>
-        `,
-        clientX,
-        clientY
-      );
-    };
-
-    const handleMove = (evt) => {
-      if (evt.clientX != null && evt.clientY != null) {
-        const tip = dom['floating-tooltip'];
-        if (tip.classList.contains('visible')) {
-          showTooltip(tip.innerHTML, evt.clientX, evt.clientY);
-        }
-      }
-    };
-
-    const handleLeave = () => {
-      dot.classList.remove('active');
-      dot.setAttribute('r', dot.dataset.baseR || '4.1');
-      clearLedgerHighlight();
-      hideTooltip();
-    };
-
-    g.addEventListener('mouseenter', handleEnter);
-    g.addEventListener('mousemove', handleMove);
-    g.addEventListener('mouseleave', handleLeave);
-    dot.addEventListener('focus', handleEnter);
-    dot.addEventListener('blur', handleLeave);
-  });
 }
 
 function renderEventLedger(round) {
@@ -1090,7 +1892,8 @@ function renderEventLedger(round) {
   dom['ledger-count'].textContent = `${events.length} event${events.length === 1 ? '' : 's'}`;
 
   if (events.length === 0) {
-    dom['event-ledger'].innerHTML = '<li class="empty-table-msg">No impact events logged in this round.</li>';
+    dom['event-ledger'].innerHTML =
+      '<li class="empty-table-msg">No impact events logged in this round.</li>';
     return;
   }
 
@@ -1117,7 +1920,7 @@ function renderEventLedger(round) {
           : '';
         actionHtml = `
           ${actorHtml}
-          <span class="ledger-weapon">${weapon ? `[${esc(weapon)}]` : 'killed'}</span>
+          <span class="ledger-weapon">${weapon ? `[${esc(weapon)}]` : 'eliminated'}</span>
           ${targetHtml}
           ${ev.headshot ? '<span class="event-tag hs">HS</span>' : ''}
           ${ev.isOpening ? '<span class="event-tag opening">Opening</span>' : ''}
@@ -1150,13 +1953,6 @@ function renderEventLedger(round) {
       `;
     })
     .join('');
-
-  // Cross-highlight chart dot when hovering a ledger row
-  dom['event-ledger'].querySelectorAll('.ledger-row').forEach((row) => {
-    const tVal = Number(row.dataset.eventTime);
-    row.addEventListener('mouseenter', () => highlightChartDotByTime(tVal));
-    row.addEventListener('mouseleave', () => clearChartDotHighlight());
-  });
 }
 
 function highlightLedgerByTime(tSec) {
@@ -1190,22 +1986,22 @@ function highlightChartDotByTime(tSec) {
 }
 
 function clearChartDotHighlight() {
-  const dots = dom['win-prob-chart'].querySelectorAll('.chart-dot.active');
-  dots.forEach((dot) => {
+  dom['win-prob-chart'].querySelectorAll('.chart-dot.active').forEach((dot) => {
     dot.classList.remove('active');
-    dot.setAttribute('r', dot.dataset.baseR || '4.1');
+    dot.setAttribute('r', dot.dataset.baseR || '4.2');
   });
 }
 
 // ============================================================================
-// 4. Player Deep-Dive Slide-Over Drawer
+// 14. Player Deep-Dive Slide-Over Drawer
 // ============================================================================
 
 function openPlayerDrawer(steamId) {
   if (!state.analysis || !steamId) return;
-  const player = state.analysis.players.find((p) => String(p.steamId) === String(steamId));
+  const player = state.playersById.get(String(steamId));
   if (!player) return;
 
+  closeMatchesMenu();
   state.activePlayerId = player.steamId;
   renderPlayerDrawer(player);
 
@@ -1223,6 +2019,64 @@ function closePlayerDrawer() {
   dom['player-drawer'].classList.remove('open');
   dom['player-drawer'].setAttribute('aria-hidden', 'true');
   hideTooltip();
+}
+
+function buildDrawerAimSectionHtml(aim) {
+  if (!aim) return '';
+  const hg = aim.hitgroups;
+
+  const barHtml =
+    hg.total > 0
+      ? `
+      <div class="drawer-hitgroup-wrap">
+        <div class="drawer-hitgroup-bar" data-hg-steam-id="${esc(aim.steamId)}">
+          ${HITGROUP_ZONES.map((z) =>
+            hg.pct[z.key] > 0
+              ? `<span class="hitgroup-seg ${z.cls}" style="width:${hg.pct[z.key].toFixed(1)}%"></span>`
+              : ''
+          ).join('')}
+        </div>
+        <div class="drawer-hitgroup-meta">
+          ${HITGROUP_ZONES.map(
+            (z) => `
+              <span class="hg-key">
+                <span class="hg-dot ${z.cls}"></span>
+                ${z.label} <strong class="mono">${Math.round(hg.pct[z.key])}%</strong>
+              </span>
+            `
+          ).join('')}
+        </div>
+      </div>
+    `
+      : '';
+
+  return `
+    <section class="drawer-section">
+      <div class="drawer-section-head">
+        <h3 class="drawer-section-title">Aim Profile</h3>
+        <span class="drawer-section-note mono">${aim.shotsHit} / ${aim.shotsFired} shots hit</span>
+      </div>
+      <div class="drawer-aim-strip">
+        <div class="drawer-aim-cell">
+          <span class="telemetry-kicker">Time to Damage</span>
+          <span class="telemetry-val">${fmtMs(aim.avgTimeToDamageMs)}</span>
+        </div>
+        <div class="drawer-aim-cell">
+          <span class="telemetry-kicker">Time to Kill</span>
+          <span class="telemetry-val">${fmtMs(aim.avgTimeToKillMs)}</span>
+        </div>
+        <div class="drawer-aim-cell">
+          <span class="telemetry-kicker">Head Accuracy</span>
+          <span class="telemetry-val">${fmtPct(aim.headAccuracyPercent, 1)}</span>
+        </div>
+        <div class="drawer-aim-cell">
+          <span class="telemetry-kicker">Counter-Strafe</span>
+          <span class="telemetry-val">${fmtPct(aim.counterStrafePercent, 1)}</span>
+        </div>
+      </div>
+      ${barHtml}
+    </section>
+  `;
 }
 
 function renderPlayerDrawer(p) {
@@ -1261,7 +2115,6 @@ function renderPlayerDrawer(p) {
     </span>
   `;
 
-  // 1) 6-Factor Rating Breakdown
   const rb = p.ratingBreakdown || {};
   const breakdownItems = [
     { label: 'Kills', val: num(rb.killsRating, 1.0) },
@@ -1274,7 +2127,6 @@ function renderPlayerDrawer(p) {
 
   const ratingBarsHtml = breakdownItems
     .map((item) => {
-      // Scale 0.00..2.00 so 1.00 sits precisely at 50% baseline marker
       const widthPct = Math.max(2, Math.min(100, (item.val / 2.0) * 100));
       const tier = ratingTier(item.val);
       return `
@@ -1290,11 +2142,13 @@ function renderPlayerDrawer(p) {
     })
     .join('');
 
-  // 2) Per-Round Swing SVG Diverging Bar Chart
   const roundSwings = Array.isArray(p.roundSwings) ? p.roundSwings : [];
+  state.currentDrawerSwings = roundSwings;
   const swingChartHtml = buildPlayerRoundSwingSvg(roundSwings);
 
-  // 3) Combat & Utility Telemetry Grid
+  const aimEntry = state.aimById.get(String(p.steamId)) || null;
+  const aimSectionHtml = buildDrawerAimSectionHtml(aimEntry);
+
   const openingTotal = num(p.openingKills) + num(p.openingDeaths);
   const openingWinPct = openingTotal > 0 ? Math.round((num(p.openingKills) / openingTotal) * 100) : 0;
   const mk = p.multiKills || {};
@@ -1309,17 +2163,19 @@ function renderPlayerDrawer(p) {
       <div class="rating-bars">${ratingBarsHtml}</div>
     </section>
 
+    ${aimSectionHtml}
+
     <section class="drawer-section">
       <div class="drawer-section-head">
         <h3 class="drawer-section-title">Per-Round Swing</h3>
-        <span class="drawer-section-note">Click any bar to inspect round</span>
+        <span class="drawer-section-note">Click any bar to jump to that round</span>
       </div>
       <div id="drawer-swing-chart-wrap" class="svg-chart-wrap">${swingChartHtml}</div>
     </section>
 
     <section class="drawer-section">
       <div class="drawer-section-head">
-        <h3 class="drawer-section-title">Combat &amp; Utility Telemetry</h3>
+        <h3 class="drawer-section-title">Combat &amp; Utility</h3>
         <span class="drawer-section-note mono">${num(p.kills)}K / ${num(p.deaths)}D / ${num(p.assists)}A</span>
       </div>
       <div class="telemetry-grid">
@@ -1331,7 +2187,7 @@ function renderPlayerDrawer(p) {
         <div class="telemetry-cell">
           <span class="telemetry-kicker">ADR / Damage</span>
           <span class="telemetry-val">${num(p.adr).toFixed(1)}</span>
-          <span class="telemetry-sub">${Math.round(num(p.damage)).toLocaleString('en-US')} total dmg</span>
+          <span class="telemetry-sub">${intFmt.format(Math.round(num(p.damage)))} total dmg</span>
         </div>
         <div class="telemetry-cell">
           <span class="telemetry-kicker">KAST / HS%</span>
@@ -1385,46 +2241,6 @@ function renderPlayerDrawer(p) {
       </div>
     </section>
   `;
-
-  // Bind interactive hover & click-to-jump on player per-round SVG bars
-  const wrap = document.getElementById('drawer-swing-chart-wrap');
-  if (wrap && roundSwings.length > 0) {
-    wrap.querySelectorAll('.player-swing-bar-group').forEach((g) => {
-      const idx = Number(g.dataset.idx);
-      const rs = roundSwings[idx];
-      if (!rs) return;
-
-      const showBarTip = (evt) => {
-        const side = normSide(rs.side) || 'CT';
-        const swing = num(rs.swingPercent, 0);
-        const cls = swingClass(swing);
-        const clientX = evt.clientX ?? g.getBoundingClientRect().left;
-        const clientY = evt.clientY ?? g.getBoundingClientRect().top;
-        showTooltip(
-          `
-            <div class="tt-head">
-              <span>Round ${num(rs.round)} (${side})</span>
-              <span class="mono ${cls === 'pos' ? 'text-pos' : cls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(swing, 1, '%')}</span>
-            </div>
-            <div class="tt-body mono">
-              ${num(rs.kills)}K · ${Math.round(num(rs.damage))} DMG · ${rs.died ? 'Eliminated' : 'Survived'}
-            </div>
-          `,
-          clientX,
-          clientY
-        );
-      };
-
-      g.addEventListener('mouseenter', showBarTip);
-      g.addEventListener('mousemove', showBarTip);
-      g.addEventListener('mouseleave', hideTooltip);
-      g.addEventListener('click', () => {
-        const targetRound = num(rs.round);
-        closePlayerDrawer();
-        selectRound(targetRound, true);
-      });
-    });
-  }
 }
 
 function buildPlayerRoundSwingSvg(roundSwings) {
@@ -1472,7 +2288,7 @@ function buildPlayerRoundSwingSvg(roundSwings) {
             y="${y.toFixed(1)}"
             width="${barW.toFixed(1)}"
             height="${barH.toFixed(1)}"
-            rx="1.5"
+            rx="2"
             fill="${fill}"
           ></rect>
           <rect
@@ -1482,7 +2298,7 @@ function buildPlayerRoundSwingSvg(roundSwings) {
             height="2.5"
             rx="1"
             fill="${sideFill}"
-            opacity="0.7"
+            opacity="0.75"
           ></rect>
           ${showTick ? `<text x="${cx.toFixed(1)}" y="${height - 4}" text-anchor="middle" class="chart-axis-text">${num(rs.round)}</text>` : ''}
         </g>
@@ -1492,10 +2308,8 @@ function buildPlayerRoundSwingSvg(roundSwings) {
 
   return `
     <svg class="player-swing-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Per-round swing diverging bar chart">
-      <!-- Top & bottom reference bounds -->
       <line x1="${pad.left}" y1="${pad.top}" x2="${width - pad.right}" y2="${pad.top}" stroke="var(--border-subtle)" stroke-width="1"></line>
       <line x1="${pad.left}" y1="${pad.top + plotH}" x2="${width - pad.right}" y2="${pad.top + plotH}" stroke="var(--border-subtle)" stroke-width="1"></line>
-      <!-- Zero baseline -->
       <line x1="${pad.left}" y1="${zeroY.toFixed(1)}" x2="${width - pad.right}" y2="${zeroY.toFixed(1)}" stroke="var(--border-strong)" stroke-width="1"></line>
 
       <text x="${pad.left - 6}" y="${pad.top + 4}" text-anchor="end" class="chart-axis-text">+${scaleLimit}%</text>
@@ -1510,33 +2324,127 @@ function buildPlayerRoundSwingSvg(roundSwings) {
 }
 
 // ============================================================================
-// Event Listeners & Global Interactions
+// 15. Delegated Event Listeners (Bound Once at Startup)
 // ============================================================================
+
+function bindDelegatedTableTooltip(container) {
+  container.addEventListener('mouseover', (evt) => {
+    const trigger = evt.target.closest('[data-tip-body]');
+    if (!trigger) return;
+    showTooltip(
+      `
+        <div class="tt-head"><span>${esc(trigger.dataset.tipTitle || '')}</span></div>
+        <div class="tt-body">${esc(trigger.dataset.tipBody || '')}</div>
+      `,
+      evt.clientX,
+      evt.clientY
+    );
+  });
+
+  container.addEventListener('mousemove', (evt) => {
+    const trigger = evt.target.closest('[data-tip-body]');
+    if (trigger) {
+      moveTooltip(evt.clientX, evt.clientY);
+    } else {
+      hideTooltip();
+    }
+  });
+
+  container.addEventListener('mouseleave', hideTooltip);
+
+  container.addEventListener('focusin', (evt) => {
+    const trigger = evt.target.closest('[data-tip-body]');
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    showTooltip(
+      `
+        <div class="tt-head"><span>${esc(trigger.dataset.tipTitle || '')}</span></div>
+        <div class="tt-body">${esc(trigger.dataset.tipBody || '')}</div>
+      `,
+      rect.left + rect.width / 2,
+      rect.top
+    );
+  });
+
+  container.addEventListener('focusout', hideTooltip);
+}
 
 function bindEvents() {
   // Theme toggle
   dom['theme-toggle-btn'].addEventListener('click', () => {
     const current = document.documentElement.getAttribute('data-theme');
-    applyTheme(current === 'light' ? 'dark' : 'light');
+    applyTheme(current === 'dark' ? 'light' : 'dark');
   });
 
-  // Upload .dem trigger & file input
-  dom['upload-demo-btn'].addEventListener('click', () => {
-    dom['demo-file-input'].click();
-  });
+  // Upload triggers
+  const triggerFilePicker = () => dom['demo-file-input'].click();
+  dom['upload-demo-btn'].addEventListener('click', triggerFilePicker);
+  dom['sample-upload-cta'].addEventListener('click', triggerFilePicker);
 
   dom['demo-file-input'].addEventListener('change', (evt) => {
     const file = evt.target.files?.[0];
     if (file) analyzeDemoFile(file);
   });
 
-  // Sample match button
-  dom['load-sample-btn'].addEventListener('click', () => {
-    fetchSampleMatch();
-  });
+  // Sample match buttons
+  dom['load-sample-btn'].addEventListener('click', fetchSampleMatch);
+  dom['matches-sample-btn'].addEventListener('click', fetchSampleMatch);
 
   // Dismiss error
   dom['error-dismiss-btn'].addEventListener('click', hideError);
+
+  // Matches dropdown switcher
+  dom['matches-menu-btn'].addEventListener('click', () => toggleMatchesMenu());
+  dom['matches-refresh-btn'].addEventListener('click', fetchSavedMatches);
+
+  dom['matches-list'].addEventListener('click', (evt) => {
+    const deleteBtn = evt.target.closest('button[data-delete-match-id]');
+    if (deleteBtn?.dataset.deleteMatchId) {
+      evt.stopPropagation();
+      deleteSavedMatchById(deleteBtn.dataset.deleteMatchId);
+      return;
+    }
+    const openBtn = evt.target.closest('button[data-match-id]');
+    if (openBtn?.dataset.matchId) {
+      loadSavedMatchById(openBtn.dataset.matchId);
+    }
+  });
+
+  // Close Matches menu when clicking outside
+  document.addEventListener('click', (evt) => {
+    if (state.matchesMenuOpen && !dom['matches-menu-wrap'].contains(evt.target)) {
+      closeMatchesMenu();
+    }
+  });
+
+  // Auto-Upload setup modal
+  dom['auto-upload-btn'].addEventListener('click', openAutoUploadModal);
+  dom['sample-autoupload-cta'].addEventListener('click', openAutoUploadModal);
+  dom['auto-upload-close-btn'].addEventListener('click', closeAutoUploadModal);
+  dom['auto-upload-backdrop'].addEventListener('click', closeAutoUploadModal);
+
+  dom['auto-upload-modal'].addEventListener('click', (evt) => {
+    const copyBtn = evt.target.closest('button[data-copy-target]');
+    if (copyBtn?.dataset.copyTarget) {
+      copyCommandText(copyBtn.dataset.copyTarget, copyBtn);
+    }
+  });
+
+  // Live SSE Toast controls
+  dom['live-toast-view-btn'].addEventListener('click', () => {
+    const id = state.toastMatchId;
+    hideLiveToast();
+    if (id) loadSavedMatchById(id);
+  });
+  dom['live-toast-dismiss-btn'].addEventListener('click', hideLiveToast);
+
+  // Primary view tabs
+  dom['primary-tabs'].addEventListener('click', (evt) => {
+    const tab = evt.target.closest('button[data-tab]');
+    if (tab?.dataset.tab) {
+      setActiveTab(tab.dataset.tab);
+    }
+  });
 
   // Window-wide drag and drop for .dem files
   window.addEventListener('dragenter', (evt) => {
@@ -1571,18 +2479,7 @@ function bindEvents() {
     if (file) analyzeDemoFile(file);
   });
 
-  // Highlights click delegation
-  dom['highlights-strip'].addEventListener('click', (evt) => {
-    const btn = evt.target.closest('button[data-action]');
-    if (!btn) return;
-    if (btn.dataset.action === 'player' && btn.dataset.steamId) {
-      openPlayerDrawer(btn.dataset.steamId);
-    } else if (btn.dataset.action === 'round' && btn.dataset.round) {
-      selectRound(Number(btn.dataset.round), true);
-    }
-  });
-
-  // Scoreboard side filter tabs
+  // --- Scoreboard Controls ---
   dom['side-filter-group'].addEventListener('click', (evt) => {
     const btn = evt.target.closest('button[data-side]');
     if (!btn) return;
@@ -1597,7 +2494,6 @@ function bindEvents() {
     renderScoreboard();
   });
 
-  // Scoreboard grouping mode
   dom['group-mode-toggle'].addEventListener('click', (evt) => {
     const btn = evt.target.closest('button[data-group]');
     if (!btn) return;
@@ -1608,44 +2504,99 @@ function bindEvents() {
     renderScoreboard();
   });
 
-  // Live player search
   dom['player-search-input'].addEventListener('input', (evt) => {
     state.searchQuery = evt.target.value;
     renderScoreboard();
   });
 
-  // Scoreboard column sorting
   dom['scoreboard-thead'].addEventListener('click', (evt) => {
     const btn = evt.target.closest('button[data-sort]');
     if (!btn) return;
     const key = btn.dataset.sort;
+    const colSpec = SCOREBOARD_COLUMNS.find((c) => c.key === key);
     if (state.sortKey === key) {
       state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
     } else {
       state.sortKey = key;
-      state.sortDir = key === 'name' ? 'asc' : 'desc';
+      state.sortDir = colSpec?.defaultDir || 'desc';
     }
     renderScoreboard();
   });
 
-  // Scoreboard row click & keyboard open drawer
-  dom['scoreboard-tbody'].addEventListener('click', (evt) => {
-    const row = evt.target.closest('tr.player-row');
-    if (row?.dataset.steamId) {
-      openPlayerDrawer(row.dataset.steamId);
-    }
+  bindDelegatedTableTooltip(dom['scoreboard-thead']);
+
+  const bindPlayerRowOpen = (tbody) => {
+    tbody.addEventListener('click', (evt) => {
+      const row = evt.target.closest('tr.player-row');
+      if (row?.dataset.steamId) openPlayerDrawer(row.dataset.steamId);
+    });
+    tbody.addEventListener('keydown', (evt) => {
+      if (evt.key !== 'Enter' && evt.key !== ' ') return;
+      const row = evt.target.closest('tr.player-row');
+      if (row?.dataset.steamId) {
+        evt.preventDefault();
+        openPlayerDrawer(row.dataset.steamId);
+      }
+    });
+  };
+
+  bindPlayerRowOpen(dom['scoreboard-tbody']);
+
+  // --- Aim Stats Controls ---
+  dom['aim-group-toggle'].addEventListener('click', (evt) => {
+    const btn = evt.target.closest('button[data-group]');
+    if (!btn) return;
+    state.aimGroupMode = btn.dataset.group;
+    dom['aim-group-toggle'].querySelectorAll('.seg-btn').forEach((el) => {
+      el.classList.toggle('active', el.dataset.group === state.aimGroupMode);
+    });
+    renderAimStats();
   });
 
-  dom['scoreboard-tbody'].addEventListener('keydown', (evt) => {
-    if (evt.key !== 'Enter' && evt.key !== ' ') return;
-    const row = evt.target.closest('tr.player-row');
-    if (row?.dataset.steamId) {
-      evt.preventDefault();
-      openPlayerDrawer(row.dataset.steamId);
-    }
+  dom['aim-search-input'].addEventListener('input', (evt) => {
+    state.aimSearchQuery = evt.target.value;
+    renderAimStats();
   });
 
-  // Round strip click & hover tooltip
+  dom['aim-thead'].addEventListener('click', (evt) => {
+    const btn = evt.target.closest('button[data-sort]');
+    if (!btn) return;
+    const key = btn.dataset.sort;
+    const colSpec = AIM_COLUMNS.find((c) => c.key === key);
+    if (state.aimSortKey === key) {
+      state.aimSortDir = state.aimSortDir === 'desc' ? 'asc' : 'desc';
+    } else {
+      state.aimSortKey = key;
+      state.aimSortDir = colSpec?.defaultDir || 'desc';
+    }
+    renderAimStats();
+  });
+
+  bindDelegatedTableTooltip(dom['aim-thead']);
+  bindPlayerRowOpen(dom['aim-tbody']);
+
+  const bindHitgroupHover = (container) => {
+    container.addEventListener('mouseover', (evt) => {
+      const bar = evt.target.closest('[data-hg-steam-id]');
+      if (!bar) return;
+      const entry = state.aimById.get(bar.dataset.hgSteamId);
+      if (!entry) return;
+      showTooltip(buildHitgroupTooltipHtml(entry), evt.clientX, evt.clientY);
+    });
+    container.addEventListener('mousemove', (evt) => {
+      const bar = evt.target.closest('[data-hg-steam-id]');
+      if (bar) {
+        moveTooltip(evt.clientX, evt.clientY);
+      } else if (!evt.target.closest('.player-swing-bar-group')) {
+        hideTooltip();
+      }
+    });
+    container.addEventListener('mouseleave', hideTooltip);
+  };
+
+  bindHitgroupHover(dom['aim-tbody']);
+
+  // --- Rounds Tab Controls ---
   dom['round-strip'].addEventListener('click', (evt) => {
     const cell = evt.target.closest('button.round-cell');
     if (cell?.dataset.round) {
@@ -1656,15 +2607,14 @@ function bindEvents() {
   dom['round-strip'].addEventListener('mouseover', (evt) => {
     const cell = evt.target.closest('button.round-cell');
     if (!cell || !state.analysis) return;
-    const rNum = Number(cell.dataset.round);
-    const r = state.analysis.rounds.find((item) => item.roundNumber === rNum);
+    const r = state.roundsByNum.get(Number(cell.dataset.round));
     if (!r) return;
 
     const side = normSide(r.winnerSide) || 'CT';
     const reason = normEndReason(r.endReason);
     const mvpPart = r.mvpName
       ? `MVP: ${esc(r.mvpName)} (${fmtSigned(r.mvpSwingPercent, 1, '%')})`
-      : `${esc(teamDisplayName(r.winner))}`;
+      : esc(teamDisplayName(r.winner));
 
     showTooltip(
       `
@@ -1680,20 +2630,15 @@ function bindEvents() {
   });
 
   dom['round-strip'].addEventListener('mousemove', (evt) => {
-    const cell = evt.target.closest('button.round-cell');
-    if (!cell) {
+    if (evt.target.closest('button.round-cell')) {
+      moveTooltip(evt.clientX, evt.clientY);
+    } else {
       hideTooltip();
-      return;
-    }
-    const tip = dom['floating-tooltip'];
-    if (tip.classList.contains('visible')) {
-      showTooltip(tip.innerHTML, evt.clientX, evt.clientY);
     }
   });
 
   dom['round-strip'].addEventListener('mouseleave', hideTooltip);
 
-  // Prev / Next round buttons
   dom['prev-round-btn'].addEventListener('click', () => {
     const rounds = state.analysis?.rounds || [];
     const idx = rounds.findIndex((r) => r.roundNumber === state.selectedRound);
@@ -1706,35 +2651,178 @@ function bindEvents() {
     if (idx >= 0 && idx < rounds.length - 1) selectRound(rounds[idx + 1].roundNumber, false);
   });
 
-  // Round MVP button & event ledger player links
   dom['round-summary-bar'].addEventListener('click', (evt) => {
     const btn = evt.target.closest('button[data-steam-id]');
     if (btn?.dataset.steamId) openPlayerDrawer(btn.dataset.steamId);
   });
 
+  // Delegated Win Prob SVG Chart interactions
+  let activeChartNode = null;
+
+  const activateChartNode = (group, clientX, clientY) => {
+    if (activeChartNode && activeChartNode !== group) {
+      const prevDot = activeChartNode.querySelector('.chart-dot');
+      if (prevDot) {
+        prevDot.classList.remove('active');
+        prevDot.setAttribute('r', prevDot.dataset.baseR || '4.2');
+      }
+    }
+    activeChartNode = group;
+
+    const pt = state.currentTimelineCoords[Number(group.dataset.ptIndex)];
+    if (!pt) return;
+    const dot = group.querySelector('.chart-dot');
+    if (dot) {
+      dot.classList.add('active');
+      dot.setAttribute('r', '6');
+    }
+    highlightLedgerByTime(pt.t);
+    const ctPct = Math.round(pt.prob * 100);
+    const tPct = 100 - ctPct;
+    showTooltip(
+      `
+        <div class="tt-head">
+          <span>${esc(pt.label)}</span>
+          <span class="mono text-muted">${fmtClock(pt.t)}</span>
+        </div>
+        <div class="tt-body mono">
+          <span style="color:var(--ct)">CT ${ctPct}%</span> · <span style="color:var(--t)">T ${tPct}%</span>
+        </div>
+      `,
+      clientX,
+      clientY
+    );
+  };
+
+  const deactivateChartNode = () => {
+    if (activeChartNode) {
+      const dot = activeChartNode.querySelector('.chart-dot');
+      if (dot) {
+        dot.classList.remove('active');
+        dot.setAttribute('r', dot.dataset.baseR || '4.2');
+      }
+      activeChartNode = null;
+    }
+    clearLedgerHighlight();
+    hideTooltip();
+  };
+
+  dom['win-prob-chart'].addEventListener('mouseover', (evt) => {
+    const group = evt.target.closest('.chart-node-group');
+    if (!group) return;
+    activateChartNode(group, evt.clientX, evt.clientY);
+  });
+
+  dom['win-prob-chart'].addEventListener('mousemove', (evt) => {
+    const group = evt.target.closest('.chart-node-group');
+    if (group) {
+      moveTooltip(evt.clientX, evt.clientY);
+    } else if (activeChartNode) {
+      deactivateChartNode();
+    }
+  });
+
+  dom['win-prob-chart'].addEventListener('mouseleave', deactivateChartNode);
+
+  dom['win-prob-chart'].addEventListener('focusin', (evt) => {
+    const group = evt.target.closest('.chart-node-group');
+    if (!group) return;
+    const rect = group.getBoundingClientRect();
+    activateChartNode(group, rect.left + rect.width / 2, rect.top);
+  });
+
+  dom['win-prob-chart'].addEventListener('focusout', deactivateChartNode);
+
+  // Delegated Event Ledger click & cross-highlight
   dom['event-ledger'].addEventListener('click', (evt) => {
     const btn = evt.target.closest('button[data-steam-id]');
     if (btn?.dataset.steamId) openPlayerDrawer(btn.dataset.steamId);
   });
 
-  // Drawer close controls & Escape key
+  dom['event-ledger'].addEventListener('mouseover', (evt) => {
+    const row = evt.target.closest('.ledger-row');
+    if (row) highlightChartDotByTime(Number(row.dataset.eventTime));
+  });
+
+  dom['event-ledger'].addEventListener('mouseleave', clearChartDotHighlight);
+
+  // --- Player Deep-Dive Drawer Delegated Interactions ---
   dom['drawer-close-btn'].addEventListener('click', closePlayerDrawer);
   dom['drawer-backdrop'].addEventListener('click', closePlayerDrawer);
 
+  bindHitgroupHover(dom['drawer-body']);
+
+  dom['drawer-body'].addEventListener('mouseover', (evt) => {
+    const group = evt.target.closest('.player-swing-bar-group');
+    if (!group) return;
+    const rs = state.currentDrawerSwings[Number(group.dataset.idx)];
+    if (!rs) return;
+
+    const side = normSide(rs.side) || 'CT';
+    const swing = num(rs.swingPercent, 0);
+    const cls = swingClass(swing);
+    showTooltip(
+      `
+        <div class="tt-head">
+          <span>Round ${num(rs.round)} (${side})</span>
+          <span class="mono ${cls === 'pos' ? 'text-pos' : cls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(swing, 1, '%')}</span>
+        </div>
+        <div class="tt-body mono">
+          ${num(rs.kills)}K · ${Math.round(num(rs.damage))} DMG · ${rs.died ? 'Eliminated' : 'Survived'}
+        </div>
+      `,
+      evt.clientX,
+      evt.clientY
+    );
+  });
+
+  dom['drawer-body'].addEventListener('mousemove', (evt) => {
+    if (evt.target.closest('.player-swing-bar-group')) {
+      moveTooltip(evt.clientX, evt.clientY);
+    }
+  });
+
+  dom['drawer-body'].addEventListener('click', (evt) => {
+    const group = evt.target.closest('.player-swing-bar-group');
+    if (!group) return;
+    const rs = state.currentDrawerSwings[Number(group.dataset.idx)];
+    if (!rs) return;
+    const targetRound = num(rs.round);
+    closePlayerDrawer();
+    selectRound(targetRound, true);
+  });
+
+  // Escape closes active overlay in priority order
   document.addEventListener('keydown', (evt) => {
-    if (evt.key === 'Escape' && state.activePlayerId !== null) {
+    if (evt.key !== 'Escape') return;
+    if (state.autoUploadOpen) {
+      closeAutoUploadModal();
+    } else if (state.activePlayerId !== null) {
       closePlayerDrawer();
+    } else if (state.matchesMenuOpen) {
+      closeMatchesMenu();
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
     }
   });
 }
 
 // ============================================================================
-// Bootstrap
+// 16. Bootstrap
 // ============================================================================
 
 document.addEventListener('DOMContentLoaded', () => {
   cacheDom();
   initTheme();
   bindEvents();
+  renderWatchStatus();
   fetchSampleMatch();
+  fetchSavedMatches();
+  fetchServerHealth();
+  connectLiveEvents();
 });

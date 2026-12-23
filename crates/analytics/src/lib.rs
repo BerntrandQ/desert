@@ -1,19 +1,23 @@
-//! CS2 statistical analytics & Round Swing engine (`cs2-analytics`).
+//! CS2 statistical analytics, Aim Stats, and Round Swing engine (`cs2-analytics`).
 //!
 //! Computes empirically calibrated win-probability timelines, HLTV Rating 3.0
 //! inspired Round Swing and 6-factor composite ratings, KAST%, opening duels,
 //! 5-second trades, multi-kills, 1vX clutches, utility/flash telemetry, and
-//! match highlights from a normalized [`cs2_core::ParsedMatch`].
+//! per-player Aim Stats (Time to Damage, Time to Kill, Counter-Strafe %,
+//! First-Bullet Accuracy %, and Hitgroup Breakdown) from a normalized
+//! [`cs2_core::ParsedMatch`].
 
+pub mod aim;
 pub mod rating;
 pub mod sample;
 pub mod stats;
 pub mod win_prob;
 
+pub use aim::{is_firearm_weapon, is_utility_weapon};
 pub use cs2_core::*;
 pub use rating::{compute_rating, MultiKillsRef, RatingInput};
 pub use sample::generate_sample_match;
-pub use stats::{analyze_match, is_utility_weapon};
+pub use stats::analyze_match;
 pub use win_prob::{classify_buy_type, compute_econ_diff_ratio, ct_win_prob};
 
 /// Runs the realistic 24-round `de_mirage` sample match through [`analyze_match`]
@@ -79,6 +83,51 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn mk_dmg(
+        tick: i32,
+        time_seconds: f64,
+        attacker: &str,
+        victim: &str,
+        attacker_side: Side,
+        victim_side: Side,
+        dmg_health: i32,
+        weapon: &str,
+        hitgroup: Hitgroup,
+    ) -> ParsedDamage {
+        ParsedDamage {
+            tick,
+            time_seconds,
+            attacker_steam_id: Some(attacker.to_string()),
+            victim_steam_id: victim.to_string(),
+            attacker_side: Some(attacker_side),
+            victim_side,
+            dmg_health,
+            weapon: weapon.to_string(),
+            hitgroup,
+        }
+    }
+
+    fn mk_shot(
+        tick: i32,
+        time_seconds: f64,
+        player: &str,
+        side: Side,
+        weapon: &str,
+        velocity_2d: Option<f32>,
+        on_ground: Option<bool>,
+    ) -> ParsedShot {
+        ParsedShot {
+            tick,
+            time_seconds,
+            player_steam_id: player.to_string(),
+            player_side: side,
+            weapon: weapon.to_string(),
+            velocity_2d,
+            on_ground,
+        }
+    }
+
     #[test]
     fn round_swing_positive_on_kills_plants_defuses_and_negative_on_deaths() {
         let round = ParsedRound {
@@ -105,6 +154,8 @@ mod tests {
                 mk_kill(3800, 43.0, Some("a1"), "b5", Some(Side::Ct), Side::T, None, false),
             ],
             damages: vec![],
+            shots: vec![],
+            spotted_events: vec![],
             flashes: vec![],
             bomb_events: vec![
                 ParsedBombEvent {
@@ -178,10 +229,6 @@ mod tests {
 
     #[test]
     fn kast_trades_clutches_and_teamkills_are_tracked_accurately() {
-        // Round 1: b1 kills a1 at 15.0s; a2 trades b1 at 18.5s (within 5.0s window!).
-        // Then b2 kills a2, a3, a4 -> a5 is left in a 1v4 clutch!
-        // Wait: make b2 kill a2 (25s), a3 (27s), a4 (29s); b3 teamkills b4 (31s - no positive swing!).
-        // Wait: a5 is 1v4 when a4 dies at 29s, then kills b2, b3, b5 -> wins 1v4 clutch!
         let round = ParsedRound {
             round_number: 1,
             ct_team: TeamId::A,
@@ -213,6 +260,8 @@ mod tests {
                 mk_kill(3800, 44.0, Some("a5"), "b5", Some(Side::Ct), Side::T, None, false),
             ],
             damages: vec![],
+            shots: vec![],
+            spotted_events: vec![],
             flashes: vec![],
             bomb_events: vec![],
         };
@@ -234,28 +283,23 @@ mod tests {
         let analysis = analyze_match(&parsed);
         let find = |id: &str| analysis.players.iter().find(|p| p.steam_id == id).unwrap();
 
-        // a1 was traded within 3.5s -> traded_deaths = 1, KAST = 100%!
         let a1 = find("a1");
         assert_eq!(a1.traded_deaths, 1);
         assert_eq!(a1.opening_deaths, 1);
         assert_eq!(a1.kast_percent, 100.0);
 
-        // a2 got trade kill -> trade_kills = 1, KAST = 100%
         let a2 = find("a2");
         assert_eq!(a2.trade_kills, 1);
         assert_eq!(a2.kast_percent, 100.0);
 
-        // a3 got flash assist -> assists = 1, flash_assists = 1, KAST = 100%
         let a3 = find("a3");
         assert_eq!(a3.assists, 1);
         assert_eq!(a3.flash_assists, 1);
         assert_eq!(a3.kast_percent, 100.0);
 
-        // a4 died with no kill, no assist, not traded -> KAST = 0%
         let a4 = find("a4");
         assert_eq!(a4.kast_percent, 0.0);
 
-        // a5 won 1v4 clutch + 3K
         let a5 = find("a5");
         assert_eq!(a5.clutches.attempts, 1);
         assert_eq!(a5.clutches.v4, 1);
@@ -263,11 +307,9 @@ mod tests {
         assert_eq!(a5.multi_kills.k3, 1);
         assert_eq!(a5.kast_percent, 100.0);
 
-        // b2 got 3K (a2, a3, a4)
         let b2 = find("b2");
         assert_eq!(b2.multi_kills.k3, 1);
 
-        // b3 teamkilled b4 -> 0 kills credited, teamkill event has negative actor swing
         let b3 = find("b3");
         assert_eq!(b3.kills, 0);
         let tk_ev = analysis.rounds[0]
@@ -277,6 +319,231 @@ mod tests {
             .unwrap();
         assert!(tk_ev.actor_swing_percent < 0.0);
         assert_eq!(tk_ev.target_swing_percent, 0.0);
+    }
+
+    #[test]
+    fn post_round_kills_and_edge_cases_never_drop_valid_kills() {
+        // Tests all 3 kill-counting audit fixes:
+        // 1. Post-round kill after bomb defuse AND after end_tick still counts as a kill/death,
+        //    while locking win-prob at 1.0 and giving 0.0 swing (and not triggering fake clutches).
+        // 2. Side-mismatch kill (victim registered on Team B/T but kill says victim_side = Ct)
+        //    is NOT dropped.
+        // 3. Attacker missing from parsed.players with attacker_side = None is registered and credited.
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::BombDefused,
+            freeze_end_tick: 1000,
+            end_tick: 4000,
+            duration_seconds: 46.88,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            kills: vec![
+                // Normal in-round kill
+                mk_kill(2000, 15.6, Some("a1"), "b1", Some(Side::Ct), Side::T, None, false),
+                // Attacker "sub1" not in roster & attacker_side = None
+                mk_kill(2400, 21.9, Some("sub1"), "b2", None, Side::T, None, false),
+                // Side-mismatch kill: b3 is Team B (T), but kill reports victim_side = Ct
+                mk_kill(2800, 28.1, Some("a1"), "b3", Some(Side::T), Side::Ct, None, false),
+                // Duplicate death of b1 -> must still be deduplicated!
+                mk_kill(2900, 29.7, Some("a2"), "b1", Some(Side::Ct), Side::T, None, false),
+                // Post-round exit kill AFTER bomb defused & AFTER end_tick (tick 4200 > 4000)!
+                mk_kill(4200, 50.0, Some("b4"), "a2", Some(Side::T), Side::Ct, None, false),
+            ],
+            damages: vec![],
+            shots: vec![],
+            spotted_events: vec![],
+            flashes: vec![],
+            bomb_events: vec![
+                ParsedBombEvent {
+                    tick: 3000,
+                    time_seconds: 31.25,
+                    event_type: BombEventType::Planted,
+                    player_steam_id: Some("b4".to_string()),
+                    site: Some("A".to_string()),
+                },
+                ParsedBombEvent {
+                    tick: 4000,
+                    time_seconds: 46.88,
+                    event_type: BombEventType::Defused,
+                    player_steam_id: Some("a1".to_string()),
+                    site: Some("A".to_string()),
+                },
+            ],
+        };
+
+        let parsed = ParsedMatch {
+            filename: "edge_kills.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 50.0,
+            file_size_bytes: 1000,
+            parse_time_ms: 1,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let find = |id: &str| analysis.players.iter().find(|p| p.steam_id == id).unwrap();
+
+        // a1 got b1 AND side-mismatched b3 -> 2 kills!
+        assert_eq!(find("a1").kills, 2);
+        // sub1 (absent from parsed.players, attacker_side=None) was registered and credited 1 kill!
+        assert_eq!(find("sub1").kills, 1);
+        // Duplicate kill on b1 was NOT double-counted for a2!
+        assert_eq!(find("a2").kills, 0);
+        // Post-round kill by b4 on a2 WAS counted in K/D!
+        assert_eq!(find("b4").kills, 1);
+        assert_eq!(find("a2").deaths, 1);
+
+        // Post-round kill event must NOT corrupt win-prob (stays 1.0) and must have 0.0 swing.
+        let r1 = &analysis.rounds[0];
+        let post_ev = r1
+            .events
+            .iter()
+            .find(|e| e.event_type == "kill" && e.actor_steam_id.as_deref() == Some("b4"))
+            .expect("post-round kill event present");
+        assert_eq!(post_ev.ct_win_prob_before, 1.0);
+        assert_eq!(post_ev.ct_win_prob_after, 1.0);
+        assert_eq!(post_ev.actor_swing_percent, 0.0);
+        assert_eq!(post_ev.target_swing_percent, 0.0);
+        assert_eq!(r1.win_prob_timeline.last().unwrap().ct_win_prob, 1.0);
+    }
+
+    #[test]
+    fn aim_stats_computes_ttd_ttk_accuracy_counter_strafe_first_bullet_and_hitgroups() {
+        // 64 tick => 16 ticks = 250ms, 32 ticks = 500ms, 6 ticks = 93.75ms.
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 4000,
+            duration_seconds: 46.88,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            spotted_events: vec![
+                // a1 spots b1 at tick 1968 -> first hit at tick 2000 (32 ticks = 500.0ms TTD)
+                ParsedSpottedEvent {
+                    tick: 1968,
+                    time_seconds: 15.125,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b1".into(),
+                },
+                // Stale spot of b2 4 seconds earlier (should be filtered > 2500ms!)
+                ParsedSpottedEvent {
+                    tick: 2100,
+                    time_seconds: 17.1875,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b2".into(),
+                },
+                // Fresh spot of b3 at tick 2776 -> first hit at tick 2800 (24 ticks = 375.0ms TTD)
+                ParsedSpottedEvent {
+                    tick: 2776,
+                    time_seconds: 27.75,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b3".into(),
+                },
+            ],
+            shots: vec![
+                // Burst 1 on b1: opening shot at 2000 hits Chest (counter-strafed: 12 u/s)
+                mk_shot(2000, 15.625, "a1", Side::Ct, "ak47", Some(12.0), Some(true)),
+                // Follow-up shot at 2006 misses (moving: 160 u/s -> NOT counter-strafed)
+                mk_shot(2006, 15.719, "a1", Side::Ct, "ak47", Some(160.0), Some(true)),
+                // Follow-up shot at 2016 kills b1 with Headshot (TTK = 16 ticks = 250.0ms; counter-strafed: 20 u/s)
+                mk_shot(2016, 15.875, "a1", Side::Ct, "ak47", Some(20.0), Some(true)),
+                // Burst 2 on b2 (after >450ms pause): opening shot at 2500 misses (jumping -> NOT counter-strafed)
+                mk_shot(2500, 23.4375, "a1", Side::Ct, "ak47", Some(30.0), Some(false)),
+                // Follow-up shot at 2506 hits Stomach (counter-strafed: 15 u/s)
+                mk_shot(2506, 23.531, "a1", Side::Ct, "ak47", Some(15.0), Some(true)),
+                // Burst 3 on b3: opening 1-tap headshot at 2800 (TTK = 0.0ms; counter-strafed: 5 u/s)
+                mk_shot(2800, 28.125, "a1", Side::Ct, "ak47", Some(5.0), Some(true)),
+                // Non-firearm knife swing must be ignored!
+                mk_shot(2900, 29.6875, "a1", Side::Ct, "knife", Some(240.0), Some(true)),
+            ],
+            damages: vec![
+                // Duel 1 on b1: Chest (27) + Head (73) = 100
+                mk_dmg(2000, 15.625, "a1", "b1", Side::Ct, Side::T, 27, "ak47", Hitgroup::Chest),
+                mk_dmg(2016, 15.875, "a1", "b1", Side::Ct, Side::T, 73, "ak47", Hitgroup::Head),
+                // Duel 2 on b2: Stomach (34)
+                mk_dmg(2506, 23.531, "a1", "b2", Side::Ct, Side::T, 34, "ak47", Hitgroup::Stomach),
+                // Duel 3 on b3: 1-tap Neck/Head (100)
+                mk_dmg(2800, 28.125, "a1", "b3", Side::Ct, Side::T, 100, "ak47", Hitgroup::Neck),
+                // Utility grenade damage must NOT count as firearm hit or firearm damage/shot!
+                mk_dmg(2850, 28.9, "a1", "b4", Side::Ct, Side::T, 45, "hegrenade", Hitgroup::Generic),
+            ],
+            kills: vec![
+                mk_kill(2016, 15.875, Some("a1"), "b1", Some(Side::Ct), Side::T, None, false),
+                mk_kill(2800, 28.125, Some("a1"), "b3", Some(Side::Ct), Side::T, None, false),
+            ],
+            flashes: vec![],
+            bomb_events: vec![],
+        };
+
+        let parsed = ParsedMatch {
+            filename: "aim_test.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 46.88,
+            file_size_bytes: 1000,
+            parse_time_ms: 1,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let a1 = analysis
+            .aim_stats
+            .iter()
+            .find(|p| p.steam_id == "a1")
+            .unwrap();
+
+        // 6 firearm shots fired (knife excluded), 4 unique hit ticks (2000, 2016, 2506, 2800).
+        assert_eq!(a1.shots_fired, 6);
+        assert_eq!(a1.shots_hit, 4);
+        assert_eq!(a1.accuracy_percent, 66.67);
+        // Hitgroups: Head(1) + Neck(1) = 2 head, 1 chest, 1 stomach -> 2/4 = 50.0% head accuracy.
+        assert_eq!(a1.head_hits, 2);
+        assert_eq!(a1.hitgroups.head, 2);
+        assert_eq!(a1.hitgroups.chest, 1);
+        assert_eq!(a1.hitgroups.stomach, 1);
+        assert_eq!(a1.hitgroups.arms, 0);
+        assert_eq!(a1.hitgroups.legs, 0);
+        assert_eq!(a1.head_accuracy_percent, 50.0);
+        assert_eq!(a1.headshot_kill_percent, 100.0);
+        // TTD: 500.0ms (b1) and 375.0ms (b3), stale 6.3s spot on b2 filtered -> avg 437.5ms!
+        assert_eq!(a1.avg_time_to_damage_ms, Some(437.5));
+        // TTK: 250.0ms (b1) and 0.0ms (b3 1-tap) -> avg 125.0ms!
+        assert_eq!(a1.avg_time_to_kill_ms, Some(125.0));
+        // Counter-strafe: 4 of 6 firearm shots (2000, 2016, 2506, 2800; 2006 moving, 2500 jumping) -> 66.67%
+        assert_eq!(a1.counter_strafe_percent, Some(66.67));
+        // First-bullet accuracy: 3 bursts (2000 hit, 2500 miss, 2800 hit) -> 2/3 = 66.67%
+        assert_eq!(a1.first_bullet_accuracy_percent, 66.67);
+        // Firearm damage = 27 + 73 + 34 + 100 = 234 over 6 shots = 39.0 dmg/shot (HE 45 excluded)
+        assert_eq!(a1.avg_damage_per_shot, 39.0);
+
+        // Player with 0 shots / 0 kills has clean None optional metrics.
+        let b5 = analysis
+            .aim_stats
+            .iter()
+            .find(|p| p.steam_id == "b5")
+            .unwrap();
+        assert_eq!(b5.shots_fired, 0);
+        assert_eq!(b5.avg_time_to_damage_ms, None);
+        assert_eq!(b5.avg_time_to_kill_ms, None);
+        assert_eq!(b5.counter_strafe_percent, None);
     }
 
     #[test]
@@ -293,6 +560,7 @@ mod tests {
         assert_eq!(analysis.match_info.team_b.first_half_score, 5);
         assert_eq!(analysis.match_info.team_b.second_half_score, 6);
         assert_eq!(analysis.players.len(), 10);
+        assert_eq!(analysis.aim_stats.len(), 10);
         assert_eq!(analysis.rounds.len(), 24);
 
         // Verify average composite rating across all 10 players is calibrated near 1.00.
@@ -304,8 +572,9 @@ mod tests {
             avg_rating
         );
 
-        // Verify all floats across players and rounds are finite and sensible.
-        for p in &analysis.players {
+        // Verify all floats across players and aim_stats are finite, aligned, and realistic.
+        for (p, aim) in analysis.players.iter().zip(analysis.aim_stats.iter()) {
+            assert_eq!(p.steam_id, aim.steam_id);
             assert!(p.rating.is_finite() && p.rating > 0.0);
             assert!(p.ct_rating.is_finite() && p.ct_rating > 0.0);
             assert!(p.t_rating.is_finite() && p.t_rating > 0.0);
@@ -313,25 +582,69 @@ mod tests {
             assert!(p.kast_percent.is_finite() && (0.0..=100.0).contains(&p.kast_percent));
             assert!(p.round_swing_percent.is_finite());
             assert_eq!(p.round_swings.len(), 24);
+
+            // Realistic CS2 Aim Stats checks for every sample player.
+            assert!(aim.shots_fired >= 40, "{} shots_fired={}", aim.name, aim.shots_fired);
+            assert!(aim.shots_hit > 0 && aim.shots_hit <= aim.shots_fired);
+            assert!(
+                (10.0..=75.0).contains(&aim.accuracy_percent),
+                "{} accuracy_percent={}",
+                aim.name,
+                aim.accuracy_percent
+            );
+            assert_eq!(aim.headshot_kill_percent, p.hs_percent);
+            let ttd = aim.avg_time_to_damage_ms.expect("sample TTD present");
+            assert!(
+                (380.0..=720.0).contains(&ttd),
+                "{} avg_time_to_damage_ms={}",
+                aim.name,
+                ttd
+            );
+            let ttk = aim.avg_time_to_kill_ms.expect("sample TTK present");
+            assert!(
+                (0.0..=550.0).contains(&ttk),
+                "{} avg_time_to_kill_ms={}",
+                aim.name,
+                ttk
+            );
+            let cs_pct = aim.counter_strafe_percent.expect("sample counter-strafe present");
+            assert!(
+                (65.0..=96.0).contains(&cs_pct),
+                "{} counter_strafe_percent={}",
+                aim.name,
+                cs_pct
+            );
+            assert!(
+                (10.0..=85.0).contains(&aim.first_bullet_accuracy_percent),
+                "{} first_bullet_accuracy_percent={}",
+                aim.name,
+                aim.first_bullet_accuracy_percent
+            );
+            assert!(aim.avg_damage_per_shot > 2.0);
+            let hg_sum = aim.hitgroups.head
+                + aim.hitgroups.chest
+                + aim.hitgroups.stomach
+                + aim.hitgroups.arms
+                + aim.hitgroups.legs;
+            assert!(hg_sum > 0, "{} hitgroups empty", aim.name);
         }
 
-        // Verify rich highlights and varied CS2 stats exist in the sample match.
-        assert!(!analysis.highlights.match_mvp.steam_id.is_empty());
-        let bsr = analysis
-            .highlights
-            .biggest_swing_round
-            .as_ref()
-            .expect("biggest_swing_round present");
-        assert!(bsr.swing_percent > 30.0, "expected standout single-round swing, got {}", bsr.swing_percent);
-
         let total_clutches: u32 = analysis.players.iter().map(|p| p.clutch_wins).sum();
-        assert!(total_clutches >= 3, "expected >= 3 clutch wins in sample match, got {}", total_clutches);
+        assert!(
+            total_clutches >= 3,
+            "expected >= 3 clutch wins in sample match, got {}",
+            total_clutches
+        );
         let total_mk: u32 = analysis
             .players
             .iter()
             .map(|p| p.multi_kills.k2 + p.multi_kills.k3 + p.multi_kills.k4 + p.multi_kills.k5)
             .sum();
-        assert!(total_mk >= 15, "expected >= 15 multi-kill rounds, got {}", total_mk);
+        assert!(
+            total_mk >= 15,
+            "expected >= 15 multi-kill rounds, got {}",
+            total_mk
+        );
 
         // Verify all 4 buy types appear across the 24 rounds.
         let mut buy_types = std::collections::HashSet::new();
@@ -344,9 +657,11 @@ mod tests {
         assert!(buy_types.contains("force"));
         assert!(buy_types.contains("full"));
 
-        // Verify JSON serialization produces valid JSON with no NaN/null surprises.
+        // Verify JSON serialization produces valid JSON with no NaN/highlights/tickrate.
         let json = serde_json::to_string(&analysis).expect("serialize sample MatchAnalysis");
         assert!(!json.contains("NaN"));
+        assert!(!json.contains("\"highlights\""));
+        assert!(!json.contains("\"tickrate\""));
         let roundtrip: MatchAnalysis =
             serde_json::from_str(&json).expect("deserialize sample MatchAnalysis");
         assert_eq!(roundtrip, analysis);
@@ -370,9 +685,132 @@ mod tests {
         let analysis = analyze_match(&empty);
         assert_eq!(analysis.match_info.total_rounds, 0);
         assert!(analysis.players.is_empty());
+        assert!(analysis.aim_stats.is_empty());
         assert!(analysis.rounds.is_empty());
-        assert!(analysis.highlights.biggest_swing_round.is_none());
         let json = serde_json::to_string(&analysis).expect("serialize empty analysis");
         assert!(!json.contains("NaN"));
+    }
+
+    #[test]
+    fn aim_stats_deduplicates_collateral_ticks_and_supports_burst_fallback_ttd() {
+        // No spotted_events in this round -> TTD falls back to burst-start-to-first-damage.
+        // 1 AWP shot at tick 2000 collaterals BOTH b1 and b2 on the same tick (1 shot fired, 1 shot hit, <= 100%).
+        // 1 rifle burst starting at tick 2500 (miss) then hitting b3 at tick 2508 (8 ticks = 125.0ms).
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 3000,
+            duration_seconds: 31.25,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            spotted_events: vec![],
+            shots: vec![
+                mk_shot(2000, 15.625, "a1", Side::Ct, "awp", None, None),
+                mk_shot(2500, 23.4375, "a2", Side::Ct, "ak47", None, None),
+                mk_shot(2508, 23.5625, "a2", Side::Ct, "ak47", None, None),
+            ],
+            damages: vec![
+                mk_dmg(2000, 15.625, "a1", "b1", Side::Ct, Side::T, 100, "awp", Hitgroup::Chest),
+                mk_dmg(2000, 15.625, "a1", "b2", Side::Ct, Side::T, 100, "awp", Hitgroup::Stomach),
+                mk_dmg(2508, 23.5625, "a2", "b3", Side::Ct, Side::T, 100, "ak47", Hitgroup::Head),
+            ],
+            kills: vec![
+                mk_kill(2000, 15.625, Some("a1"), "b1", Some(Side::Ct), Side::T, None, false),
+                mk_kill(2000, 15.625, Some("a1"), "b2", Some(Side::Ct), Side::T, None, false),
+                mk_kill(2508, 23.5625, Some("a2"), "b3", Some(Side::Ct), Side::T, None, false),
+            ],
+            flashes: vec![],
+            bomb_events: vec![],
+        };
+
+        let parsed = ParsedMatch {
+            filename: "collateral.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 31.25,
+            file_size_bytes: 512,
+            parse_time_ms: 1,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let a1 = analysis.aim_stats.iter().find(|p| p.steam_id == "a1").unwrap();
+        assert_eq!(a1.shots_fired, 1);
+        assert_eq!(a1.shots_hit, 1); // Collateral on same tick deduplicated to 1 shot hit!
+        assert_eq!(a1.accuracy_percent, 100.0);
+        assert_eq!(a1.hitgroups.chest, 1);
+        assert_eq!(a1.hitgroups.stomach, 1);
+        assert_eq!(a1.counter_strafe_percent, None); // Velocity absent -> None
+        assert_eq!(a1.avg_time_to_kill_ms, Some(0.0));
+
+        let a2 = analysis.aim_stats.iter().find(|p| p.steam_id == "a2").unwrap();
+        assert_eq!(a2.shots_fired, 2);
+        assert_eq!(a2.shots_hit, 1);
+        assert_eq!(a2.first_bullet_accuracy_percent, 0.0);
+        // Fallback TTD: burst started at 2500, first hit at 2508 -> 8 / 64 * 1000 = 125.0ms!
+        assert_eq!(a2.avg_time_to_damage_ms, Some(125.0));
+    }
+
+    #[test]
+    fn post_round_kill_after_time_ran_out_preserves_ct_survivor_swing_and_counts_kill() {
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::TimeRanOut,
+            freeze_end_tick: 1000,
+            end_tick: 8360, // 115.0s
+            duration_seconds: 115.0,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            kills: vec![
+                // T kills a saving CT 2 seconds AFTER time ran out (tick 8488 > 8360)!
+                mk_kill(8488, 117.0, Some("b1"), "a1", Some(Side::T), Side::Ct, None, false),
+            ],
+            damages: vec![],
+            shots: vec![],
+            spotted_events: vec![],
+            flashes: vec![],
+            bomb_events: vec![],
+        };
+
+        let parsed = ParsedMatch {
+            filename: "time_ran_out.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 117.0,
+            file_size_bytes: 512,
+            parse_time_ms: 1,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let find = |id: &str| analysis.players.iter().find(|p| p.steam_id == id).unwrap();
+
+        // Post-round kill counts on scoreboard (K/D), NOT opening kill, 0 swing!
+        let b1 = find("b1");
+        assert_eq!(b1.kills, 1);
+        assert_eq!(b1.opening_kills, 0);
+        assert_eq!(b1.round_swing_percent, 0.0);
+
+        // a1 survived until TimeRanOut (still receives CT survivor swing) and records death.
+        let a1 = find("a1");
+        assert_eq!(a1.deaths, 1);
+        assert!(a1.round_swing_percent > 5.0);
     }
 }

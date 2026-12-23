@@ -2,8 +2,13 @@
 
 pub mod error;
 pub mod handlers;
+pub mod http_client;
+pub mod sha256;
+pub mod store;
+pub mod watcher;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderValue};
@@ -17,6 +22,11 @@ use tower_http::trace::TraceLayer;
 
 pub use crate::handlers::warm_sample_cache;
 use crate::handlers::AppState;
+pub use crate::store::{MatchStore, MatchSummary, DEFAULT_DATA_DIR, MAX_STORED_MATCHES};
+pub use crate::watcher::{
+    detect_cs2_demo_dirs, parse_watch_dir_list, resolve_watch_dirs, spawn_server_watcher,
+    DEFAULT_WATCH_INTERVAL_SECS,
+};
 
 /// Default bind host address.
 pub const DEFAULT_HOST: &str = "0.0.0.0";
@@ -32,6 +42,12 @@ pub struct ServerConfig {
     pub port: u16,
     pub web_dir: Option<PathBuf>,
     pub max_upload_bytes: usize,
+    /// Directory for persisted match library files (`None` uses an in-memory store).
+    pub data_dir: Option<PathBuf>,
+    /// Directories monitored by the built-in CS2 demo auto-watcher.
+    pub watch_dirs: Vec<PathBuf>,
+    /// Polling interval for the built-in CS2 demo auto-watcher (seconds).
+    pub watch_interval_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -41,12 +57,16 @@ impl Default for ServerConfig {
             port: DEFAULT_PORT,
             web_dir: resolve_web_dir(None),
             max_upload_bytes: MAX_UPLOAD_BYTES,
+            data_dir: None,
+            watch_dirs: Vec::new(),
+            watch_interval_secs: DEFAULT_WATCH_INTERVAL_SECS,
         }
     }
 }
 
 impl ServerConfig {
-    /// Load configuration from `HOST`, `PORT`, and `WEB_DIR` environment variables.
+    /// Load configuration from `HOST`, `PORT`, `WEB_DIR`, `DATA_DIR`, `WATCH_DIR`,
+    /// `AUTO_WATCH`, and `WATCH_INTERVAL_SECS` environment variables.
     pub fn from_env() -> Self {
         let host = std::env::var("HOST")
             .ok()
@@ -61,11 +81,36 @@ impl ServerConfig {
         let web_dir_env = std::env::var("WEB_DIR").ok();
         let web_dir = resolve_web_dir(web_dir_env.as_deref());
 
+        let data_dir = match std::env::var("DATA_DIR") {
+            Ok(v) if !v.trim().is_empty() => Some(PathBuf::from(v.trim())),
+            _ => Some(PathBuf::from(DEFAULT_DATA_DIR)),
+        };
+
+        let explicit_watch_dirs = std::env::var("WATCH_DIR")
+            .ok()
+            .map(|v| parse_watch_dir_list(&v))
+            .unwrap_or_default();
+
+        let auto_watch = std::env::var("AUTO_WATCH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+        let watch_dirs = resolve_watch_dirs(&explicit_watch_dirs, auto_watch);
+
+        let watch_interval_secs = std::env::var("WATCH_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .unwrap_or(DEFAULT_WATCH_INTERVAL_SECS);
+
         Self {
             host,
             port,
             web_dir,
             max_upload_bytes: MAX_UPLOAD_BYTES,
+            data_dir,
+            watch_dirs,
+            watch_interval_secs,
         }
     }
 
@@ -99,11 +144,37 @@ pub fn resolve_web_dir(env_override: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// Construct the configured Axum [`Router`] with API endpoints, static file serving,
-/// gzip/brotli compression, CORS, and structured HTTP tracing.
+/// Construct the configured Axum [`Router`], creating a [`MatchStore`] from `config.data_dir`
+/// (or an in-memory store when `config.data_dir` is `None`).
 pub fn build_router(config: &ServerConfig) -> Router {
+    let store = match &config.data_dir {
+        Some(dir) => MatchStore::open(dir).unwrap_or_else(|err| {
+            tracing::warn!(
+                data_dir = %dir.display(),
+                error = %err,
+                "failed opening persistent match store; falling back to in-memory store"
+            );
+            MatchStore::in_memory()
+        }),
+        None => MatchStore::in_memory(),
+    };
+    build_router_with_store(config, store)
+}
+
+/// Construct the configured Axum [`Router`] using an existing shared [`MatchStore`].
+pub fn build_router_with_store(config: &ServerConfig, store: MatchStore) -> Router {
+    let watch_dirs = Arc::new(
+        config
+            .watch_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    );
+
     let state = AppState {
         max_upload_bytes: config.max_upload_bytes,
+        store,
+        watch_dirs,
     };
 
     let analyze_route = Router::new()
@@ -112,7 +183,15 @@ pub fn build_router(config: &ServerConfig) -> Router {
 
     let api_router = Router::new()
         .route("/api/health", get(handlers::health))
+        .route("/api/status", get(handlers::health))
         .route("/api/sample", get(handlers::sample))
+        .route("/api/matches", get(handlers::list_matches))
+        .route("/api/matches/exists/{sha256}", get(handlers::match_exists))
+        .route(
+            "/api/matches/{id}",
+            get(handlers::get_match).delete(handlers::delete_match),
+        )
+        .route("/api/events", get(handlers::events))
         .merge(analyze_route)
         .route("/api/{*path}", any(handlers::api_not_found))
         .with_state(state);
@@ -145,6 +224,8 @@ mod tests {
     use cs2_core::MatchAnalysis;
     use http_body_util::BodyExt;
     use serde_json::Value;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
     use tower::ServiceExt;
 
     async fn read_body_bytes(response: axum::response::Response) -> Vec<u8> {
@@ -171,23 +252,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_endpoint_returns_ok_json() {
-        let app = build_router(&ServerConfig::default());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+    async fn health_and_status_endpoints_return_ok_and_watch_dirs() {
+        let config = ServerConfig {
+            watch_dirs: vec![PathBuf::from("/tmp/cs2/replays")],
+            ..ServerConfig::default()
+        };
+        let app = build_router(&config);
 
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = read_body_bytes(response).await;
-        let json: Value = serde_json::from_slice(&body).expect("valid health JSON");
-        assert_eq!(json["status"], "ok");
-        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        for uri in ["/api/health", "/api/status"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = read_body_bytes(response).await;
+            let json: Value = serde_json::from_slice(&body).expect("valid health JSON");
+            assert_eq!(json["status"], "ok");
+            assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(json["autoWatch"], true);
+            assert_eq!(json["watchDirs"], serde_json::json!(["/tmp/cs2/replays"]));
+        }
     }
 
     #[tokio::test]
@@ -213,6 +299,11 @@ mod tests {
         assert!(content_type.contains("application/json"));
 
         let body = read_body_bytes(response).await;
+        let raw_json: Value = serde_json::from_slice(&body).expect("valid JSON");
+        assert!(raw_json.get("highlights").is_none());
+        assert!(raw_json["matchInfo"].get("tickrate").is_none());
+        assert!(raw_json["aimStats"].is_array());
+
         let analysis: MatchAnalysis =
             serde_json::from_slice(&body).expect("valid MatchAnalysis JSON");
         assert!(!analysis.players.is_empty(), "sample should contain players");
@@ -232,6 +323,284 @@ mod tests {
         assert_eq!(response2.status(), StatusCode::OK);
         let body2 = read_body_bytes(response2).await;
         assert_eq!(body, body2);
+    }
+
+    #[tokio::test]
+    async fn matches_crud_exists_and_analyze_sha256_cache_hit() {
+        let store = MatchStore::in_memory();
+        let app = build_router_with_store(&ServerConfig::default(), store.clone());
+
+        // Initially empty
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/matches")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(&read_body_bytes(list_res).await).unwrap();
+        assert_eq!(list_json["matches"].as_array().unwrap().len(), 0);
+
+        // Seed store directly with a realistic MatchAnalysis keyed to fake demo bytes
+        let fake_demo = b"SYNTHETIC_DEMO_PAYLOAD_FOR_CACHE_TEST";
+        let sha = sha256::sha256_hex(fake_demo);
+        let mut analysis = cs2_analytics::analyze_sample_match();
+        analysis.match_info.is_sample = false;
+        analysis.match_info.filename = "mirage_auto.dem".to_string();
+
+        let (summary, _, inserted) = store.insert(&sha, &analysis, "auto").unwrap();
+        assert!(inserted);
+
+        // GET /api/matches returns camelCase summary
+        let list_res2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/matches")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res2.status(), StatusCode::OK);
+        let list_json2: Value = serde_json::from_slice(&read_body_bytes(list_res2).await).unwrap();
+        let matches = list_json2["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["id"], summary.id);
+        assert_eq!(matches[0]["sha256"], sha);
+        assert_eq!(matches[0]["filename"], "mirage_auto.dem");
+        assert_eq!(matches[0]["mapName"], analysis.match_info.map_name);
+        assert_eq!(matches[0]["teamAName"], analysis.match_info.team_a.name);
+        assert_eq!(matches[0]["teamAScore"], analysis.match_info.team_a.score);
+        assert_eq!(matches[0]["teamBName"], analysis.match_info.team_b.name);
+        assert_eq!(matches[0]["teamBScore"], analysis.match_info.team_b.score);
+        assert_eq!(matches[0]["totalRounds"], analysis.match_info.total_rounds);
+        assert_eq!(matches[0]["source"], "auto");
+
+        // GET /api/matches/exists/{sha256} -> true for stored, false for unknown
+        let exists_yes = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/matches/exists/{sha}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exists_yes.status(), StatusCode::OK);
+        let exists_yes_json: Value =
+            serde_json::from_slice(&read_body_bytes(exists_yes).await).unwrap();
+        assert_eq!(exists_yes_json["exists"], true);
+        assert_eq!(exists_yes_json["id"], summary.id);
+
+        let exists_no = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/matches/exists/0000000000000000000000000000000000000000000000000000000000000000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exists_no.status(), StatusCode::OK);
+        let exists_no_json: Value =
+            serde_json::from_slice(&read_body_bytes(exists_no).await).unwrap();
+        assert_eq!(exists_no_json["exists"], false);
+        assert!(exists_no_json["id"].is_null());
+
+        // POST /api/analyze with matching SHA-256 returns cached MatchAnalysis immediately
+        let cached_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/analyze")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header("x-filename", "mirage_auto.dem")
+                    .body(Body::from(fake_demo.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_res.status(), StatusCode::OK);
+        assert_eq!(
+            cached_res
+                .headers()
+                .get("x-match-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(summary.id.as_str())
+        );
+        assert_eq!(
+            cached_res
+                .headers()
+                .get("x-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
+        let cached_analysis: MatchAnalysis =
+            serde_json::from_slice(&read_body_bytes(cached_res).await).unwrap();
+        assert_eq!(cached_analysis.match_info.filename, "mirage_auto.dem");
+
+        // GET /api/matches/{id} returns full MatchAnalysis JSON
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/matches/{}", summary.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let fetched: MatchAnalysis =
+            serde_json::from_slice(&read_body_bytes(get_res).await).unwrap();
+        assert_eq!(fetched.match_info.map_name, analysis.match_info.map_name);
+
+        // DELETE /api/matches/{id} -> 204, then 404 on repeat and GET
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/matches/{}", summary.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        let del_again = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/matches/{}", summary.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+
+        let get_missing = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/matches/{}", summary.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn sse_events_endpoint_streams_new_match_summary() {
+        let store = MatchStore::in_memory();
+        let app = build_router_with_store(&ServerConfig::default(), store.clone());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(content_type.contains("text/event-stream"));
+
+        // Publish a new match into the store; the open SSE stream must emit `event: new_match`.
+        let sha = sha256::sha256_hex(b"sse-live-demo");
+        let mut analysis = cs2_analytics::analyze_sample_match();
+        analysis.match_info.is_sample = false;
+        analysis.match_info.filename = "live_sse.dem".to_string();
+        let (summary, _, _) = store.insert(&sha, &analysis, "auto").unwrap();
+
+        let mut body = response.into_body();
+        let mut received = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame_res) = body.frame().await {
+                if let Ok(frame) = frame_res {
+                    if let Ok(data) = frame.into_data() {
+                        received.push_str(&String::from_utf8_lossy(&data));
+                        if received.contains("\n\n") || received.contains("\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("received SSE event within timeout");
+
+        assert!(
+            received.contains("event: new_match"),
+            "unexpected SSE payload: {received}"
+        );
+        let data_line = received
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .expect("SSE data line")
+            .trim();
+        let parsed: MatchSummary =
+            serde_json::from_str(data_line).expect("valid MatchSummary JSON in SSE");
+        assert_eq!(parsed.id, summary.id);
+        assert_eq!(parsed.filename, "live_sse.dem");
+        assert_eq!(parsed.source, "auto");
+    }
+
+    #[tokio::test]
+    async fn http_client_talks_to_live_server_exists_and_cached_analyze() {
+        let store = MatchStore::in_memory();
+        let app = build_router_with_store(&ServerConfig::default(), store.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let raw_bytes = b"CLIENT_E2E_DEMO_BYTES";
+        let sha = sha256::sha256_hex(raw_bytes);
+
+        let before = http_client::check_exists(&base_url, &sha).await.unwrap();
+        assert!(!before.exists);
+        assert!(before.id.is_none());
+
+        let mut analysis = cs2_analytics::analyze_sample_match();
+        analysis.match_info.is_sample = false;
+        analysis.match_info.filename = "e2e.dem".to_string();
+        let (summary, _, _) = store.insert(&sha, &analysis, "auto").unwrap();
+
+        let after = http_client::check_exists(&base_url, &sha).await.unwrap();
+        assert!(after.exists);
+        assert_eq!(after.id.as_deref(), Some(summary.id.as_str()));
+
+        let uploaded = http_client::upload_demo(&base_url, "e2e.dem", raw_bytes)
+            .await
+            .unwrap();
+        assert!(uploaded.cached);
+        assert_eq!(uploaded.match_id.as_deref(), Some(summary.id.as_str()));
+        assert_eq!(uploaded.map_name, analysis.match_info.map_name);
+
+        server.abort();
     }
 
     #[tokio::test]
