@@ -1,108 +1,83 @@
 # Desert
 
-**Desert** is a fast, clean Counter-Strike 2 (`.dem`) demo analyzer written in Rust with a zero-build-step web UI. Drop in any CS2 Source 2 demo file to inspect match scoreboards, HLTV Rating 3.0–inspired ratings, per-round win-probability timelines, and Round Swing impact telemetry.
+A fast, lightweight Counter-Strike 2 demo (`.dem`) analyzer built in Rust.
 
-## Features
-
-- **Pure-Rust CS2 Demo Parser (`awpy` 3.7.0)**: Parses Source 2 (`PBDEMS2`) `.dem` files directly in memory without `protoc` or external tooling. Reconstructs rounds from `CCSGameRules`, filters warmup and knife rounds, tracks stable team identity across MR12 halftime and overtime side swaps, caps lethal damage overkill to remaining HP, and samples freeze-end economy.
-- **Win Probability & Round Swing Engine**: Evaluates an empirically calibrated pre-plant and post-plant CT win-probability model (`0..=5 × 0..=5` alive states with economy adjustment) across every kill, bomb plant, defuse, and explosion to quantify each player's win-probability swing (`Round Swing %`).
-- **6-Factor Composite Rating**: Transparent HLTV Rating 3.0–inspired rating normalized around `1.00` with overall, CT, and T splits (`Kills`, `Damage`, `Survival`, `KAST`, `Multi-Kill`, and `Round Swing`).
-- **Full Match Telemetry**: KAST% (5.0s trade window), opening duels (`FK:FD`), trade kills/deaths, 2K–5K multi-kills, 1v1–1v5 clutches, utility damage, enemies flashed, and buy-type classification (`pistol` / `eco` / `force` / `full`).
-- **Zero-Build-Step Web UI**: Instant-loading HTML5, CSS, and ES2022 JS frontend with Dark/Light mode, drag-and-drop `.dem` upload, sortable scoreboard, interactive SVG win-probability charts, round swing event ledger, and player deep-dive drawer.
-
-## Architecture
-
-```text
-desert/
-├── Cargo.toml              # Rust workspace manifest
-├── crates/
-│   ├── core/               # `cs2-core` — normalized parser IR & camelCase API schema
-│   ├── parser/             # `cs2-parser` — Source 2 `.dem` parser & match normalization
-│   ├── analytics/          # `cs2-analytics` — win probability, Round Swing, Rating & sample match
-│   └── server/             # `cs2-server` — Axum HTTP server, compression & static asset serving
-└── web/                    # Zero-build-step frontend (`index.html`, `styles.css`, `app.js`)
-```
-
-## Rating & Round Swing Methodology
-
-### Win Probability & Round Swing
-- Each round starts at `0.0s` (freeze-time end) with an empirically calibrated CT win probability based on alive counts (`5v5` pre-plant `51.5%`, `5v4` `73.0%`, `4v5` `29.0%`, `1v1` `50.0%`; post-plant `5v5` `34.0%`, `1v1` `40.0%`), smoothly adjusted in log-odds space by team equipment ratio (capped within `±11.8%` and tapering as players die).
-- Every state-changing event (kill, bomb plant, bomb defuse, round end) computes `ΔP = P_after - P_before` in percentage points.
-  - Solo kills award `100%` of the positive team swing to the killer and the negative swing to the victim; assisted kills split positive swing `80%` killer / `20%` assister. Teamkills and suicides incur negative swing.
-  - Bomb plants and defuses attribute the probability shift directly to the planter or defuser.
-- A player's **Round Swing %** is their average net win-probability swing per round played (with overall, CT, and T splits).
-
-### Composite Rating
-Six sub-ratings normalized to a `1.00` baseline are combined into the overall, CT, and T ratings:
-
-| Component | Weight | Baseline / Mapping |
-| --- | ---: | --- |
-| Round Swing Rating | 26% | `1.00 + 0.09 × round_swing_percent` |
-| Kills Rating | 22% | `KPR / 0.68` |
-| Damage Rating | 20% | `ADR / 74.0` |
-| KAST Rating | 14% | `KAST% / 70.0` |
-| Survival Rating | 10% | `(1 - DPR) / 0.32` |
-| Multi-Kill Rating | 8% | Weighted 2K–5K per round vs. baseline |
+Drop in a CS2 match demo to get scoreboards, **Rating**, **Round Swing**, and interactive round-by-round win-probability charts — no database, build step, or external tools required.
 
 ## Quickstart
 
-Requires Rust `1.88+` (standard `cargo` toolchain, no external build dependencies).
+Requires Rust 1.88+.
 
 ```bash
+git clone https://github.com/BerntrandQ/desert.git
+cd desert
 cargo run --release -p cs2-server
 ```
 
-Open `http://127.0.0.1:3000` in your browser. Desert automatically loads a built-in 24-round MR12 sample match (`de_mirage`) on startup and lets you drag-and-drop any CS2 `.dem` file onto the page.
+Open `http://127.0.0.1:3000` in your browser. Desert loads a built-in 24-round sample match on startup, and you can drag-and-drop any CS2 `.dem` file anywhere on the page.
 
-### Configuration
+## Highlights
 
-| Environment Variable | Default | Description |
-| --- | --- | --- |
-| `HOST` | `0.0.0.0` | Bind host address |
-| `PORT` | `3000` | HTTP listen port |
-| `WEB_DIR` | Auto-detected (`./web`) | Directory containing static frontend assets (falls back to embedded assets) |
+- **Fast Rust parser** — parses Source 2 `.dem` files directly in memory (`awpy`), skipping warmup/knife rounds and handling halftime & overtime side swaps automatically.
+- **Round Swing & Win Probability** — tracks how each kill, plant, and defuse shifts win probability across every round.
+- **Composite Rating** — transparent HLTV-style rating centered on `1.00`, with overall, CT, and T splits.
+- **Full CS2 stats** — KAST%, ADR, HS%, opening duels, trades, multi-kills (2K–5K), clutches (1v1–1v5), utility damage, enemies flashed, and buy types.
+- **Clean, instant UI** — vanilla HTML/CSS/JS with dark & light modes, sortable scoreboards, SVG win-probability curves, and a player breakdown drawer.
 
-## API Endpoints
+## How Rating & Round Swing Work
 
-All JSON payloads use `camelCase` keys and support `gzip` / `br` compression.
+### Round Swing
+At every key moment in a round (kills, bomb plant, defuse), Desert estimates each team's win probability from alive counts, bomb state, and team economy. The change in win probability (`after − before`) is credited to the players involved — positive for winning plays, negative for deaths (assisted kills split credit 80/20). A player's **Round Swing %** is their average net swing per round.
 
-- **`GET /api/health`** — Health check (`200 OK`):
-  ```bash
-  curl http://127.0.0.1:3000/api/health
-  # {"status":"ok","version":"0.1.0"}
-  ```
-- **`GET /api/sample`** — Returns the cached `MatchAnalysis` JSON for the built-in 24-round sample match:
-  ```bash
-  curl http://127.0.0.1:3000/api/sample
-  ```
-- **`POST /api/analyze`** — Parses and analyzes an uploaded CS2 `.dem` file (up to 512 MiB). Accepts either `multipart/form-data` (field `demo`) or raw `application/octet-stream` (with optional `X-Filename` header):
-  ```bash
-  # Multipart upload
-  curl -X POST http://127.0.0.1:3000/api/analyze \
-    -F "demo=@match.dem"
+### Composite Rating
+Six sub-ratings normalized to `1.00` combine into the final Rating (and CT/T splits):
 
-  # Raw binary upload
-  curl -X POST http://127.0.0.1:3000/api/analyze \
-    -H "Content-Type: application/octet-stream" \
-    -H "X-Filename: match.dem" \
-    --data-binary @match.dem
-  ```
-  Returns `200 OK` with `MatchAnalysis` JSON, or structured `{ "error": "..." }` (`400`, `413`, `422`, `500`).
+| Component | Weight | Based On |
+| --- | ---: | --- |
+| Round Swing | 26% | Average win-probability swing per round |
+| Kills | 22% | Kills per round (KPR) |
+| Damage | 20% | Average damage per round (ADR) |
+| KAST | 14% | Rounds with a Kill, Assist, Survival, or Trade |
+| Survival | 10% | Survival rate (`1 − DPR`) |
+| Multi-Kills | 8% | 2K–5K rounds |
 
-## Testing & Verification
+## Project Layout
+
+| Path | Role |
+| --- | --- |
+| `crates/core` | Shared data types & JSON API schema |
+| `crates/parser` | CS2 `.dem` parsing & round normalization |
+| `crates/analytics` | Win probability, Round Swing, Rating & sample match |
+| `crates/server` | Axum HTTP API & static asset server |
+| `web/` | Frontend (`index.html`, `styles.css`, `app.js`) |
+
+## API
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/health` | Health check (`{"status":"ok","version":"..."}`) |
+| `GET /api/sample` | Cached JSON analysis for the built-in sample match |
+| `POST /api/analyze` | Analyze a `.dem` file (up to 512 MiB) via multipart `demo` field or raw body |
+
+Example:
 
 ```bash
-# Lint all crates
-cargo clippy --workspace --all-targets -- -D warnings
+curl -X POST http://127.0.0.1:3000/api/analyze -F "demo=@match.dem"
+```
 
-# Run all unit & integration tests across cs2-core, cs2-parser, cs2-analytics, cs2-server
+## Configuration
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `HOST` | `0.0.0.0` | Bind address |
+| `PORT` | `3000` | Listen port |
+| `WEB_DIR` | `./web` | Custom frontend directory (falls back to embedded assets) |
+
+## Development
+
+```bash
 cargo test --workspace
-
-# Verify frontend JavaScript syntax
-node --check web/app.js
-
-# Build release binary
-cargo build --release
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## License
