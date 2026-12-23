@@ -371,14 +371,14 @@
           <h3 class="setup-option-title">Same PC — built directly into Desert server</h3>
         </div>
         <p class="setup-option-desc">
-          Start Desert with <code>AUTO_WATCH=1</code> to automatically find your Steam CS2 <code>replays</code> folder, or point <code>WATCH_DIR</code> at a specific directory:
+          Start Desert with <code>--auto-watch</code> to automatically find your Steam CS2 <code>replays</code> folder, or pass <code>--watch</code> for a specific directory:
         </p>
         <div class="cmd-block">
-          <code id="cmd-auto-watch" class="cmd-code">AUTO_WATCH=1 cargo run --release -p cs2-server</code>
+          <code id="cmd-auto-watch" class="cmd-code">cargo run --release -p cs2-server -- --auto-watch</code>
           <button class="btn btn-soft copy-cmd-btn" type="button" data-copy-target="cmd-auto-watch">Copy</button>
         </div>
         <div class="cmd-block">
-          <code id="cmd-watch-dir" class="cmd-code">WATCH_DIR="/path/to/csgo/replays" cargo run --release -p cs2-server</code>
+          <code id="cmd-watch-dir" class="cmd-code">cargo run --release -p cs2-server -- --watch "/path/to/csgo/replays"</code>
           <button class="btn btn-soft copy-cmd-btn" type="button" data-copy-target="cmd-watch-dir">Copy</button>
         </div>
       </div>

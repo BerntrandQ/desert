@@ -30,9 +30,9 @@ Automatically analyze new demos as soon as CS2 finishes writing them:
 
 - **Same PC** (built into the server):
   ```bash
-  AUTO_WATCH=1 cargo run --release -p cs2-server
+  cargo run --release -p cs2-server -- --auto-watch
   # or specify a folder explicitly:
-  WATCH_DIR=/path/to/csgo/replays cargo run --release -p cs2-server
+  cargo run --release -p cs2-server -- --watch "/path/to/csgo/replays"
   ```
 - **Standalone uploader** (local or remote server):
   ```bash

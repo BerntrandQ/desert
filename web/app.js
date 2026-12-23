@@ -1030,7 +1030,7 @@ function renderWatchStatus() {
         <span>Server folder watching is currently off</span>
       </div>
       <div class="watch-status-sub">
-        Start the server with <code>AUTO_WATCH=1</code> or run <code>desert-watch</code> on your gaming PC using the commands below.
+        Start the server with <code>--auto-watch</code> or run <code>desert-watch</code> on your gaming PC using the commands below.
       </div>
     `;
   }

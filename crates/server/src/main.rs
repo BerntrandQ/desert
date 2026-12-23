@@ -21,7 +21,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let config = ServerConfig::from_env();
+    let config = match ServerConfig::from_env_and_args(std::env::args().skip(1)) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            println!("{}", ServerConfig::cli_usage());
+            return Ok(());
+        }
+        Err(err) => {
+            eprintln!("error: {err}\n\n{}", ServerConfig::cli_usage());
+            std::process::exit(2);
+        }
+    };
     warm_sample_cache();
 
     let store = match &config.data_dir {

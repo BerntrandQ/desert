@@ -114,6 +114,102 @@ impl ServerConfig {
         }
     }
 
+    /// Load configuration from environment variables and then apply CLI flags
+    /// (`--auto-watch`, `--watch <DIR>`, `--host <HOST>`, `--port <PORT>`,
+    /// `--interval <SECS>`, `--data-dir <DIR>`, `--help`).
+    ///
+    /// Returns `Ok(None)` when `--help` was requested.
+    pub fn from_env_and_args<I, S>(args: I) -> Result<Option<Self>, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut config = Self::from_env();
+        let mut explicit_watch_dirs = Vec::new();
+        let mut auto_watch = false;
+
+        let mut iter = args.into_iter();
+        while let Some(raw) = iter.next() {
+            let arg = raw.as_ref();
+            match arg {
+                "-h" | "--help" => return Ok(None),
+                "--auto-watch" => auto_watch = true,
+                "--watch" | "--dir" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| format!("{arg} requires a directory path"))?;
+                    explicit_watch_dirs.extend(parse_watch_dir_list(val.as_ref()));
+                }
+                "--host" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--host requires an address".to_string())?;
+                    if !val.as_ref().trim().is_empty() {
+                        config.host = val.as_ref().trim().to_string();
+                    }
+                }
+                "--port" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--port requires a port number".to_string())?;
+                    config.port = val
+                        .as_ref()
+                        .trim()
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid --port value: {}", val.as_ref()))?;
+                }
+                "--interval" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--interval requires seconds".to_string())?;
+                    let secs = val
+                        .as_ref()
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --interval value: {}", val.as_ref()))?;
+                    if secs == 0 {
+                        return Err("--interval must be greater than 0".to_string());
+                    }
+                    config.watch_interval_secs = secs;
+                }
+                "--data-dir" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--data-dir requires a path".to_string())?;
+                    if !val.as_ref().trim().is_empty() {
+                        config.data_dir = Some(PathBuf::from(val.as_ref().trim()));
+                    }
+                }
+                other => return Err(format!("unknown argument: {other} (try --help)")),
+            }
+        }
+
+        if auto_watch || !explicit_watch_dirs.is_empty() {
+            let mut merged = config.watch_dirs;
+            for dir in resolve_watch_dirs(&explicit_watch_dirs, auto_watch) {
+                if !merged.contains(&dir) {
+                    merged.push(dir);
+                }
+            }
+            config.watch_dirs = merged;
+        }
+
+        Ok(Some(config))
+    }
+
+    /// Usage string for `--help`.
+    pub fn cli_usage() -> &'static str {
+        "Usage: cs2-server [OPTIONS]\n\n\
+         Options:\n  \
+           --auto-watch          Auto-detect and watch Steam CS2 replays folders\n  \
+           --watch <DIR>         Watch a specific demo directory (repeatable)\n  \
+           --host <ADDR>         Bind address (default: 0.0.0.0, env: HOST)\n  \
+           --port <PORT>         HTTP port (default: 3000, env: PORT)\n  \
+           --interval <SECS>     Watcher poll interval in seconds (default: 5)\n  \
+           --data-dir <DIR>      Match library storage directory (default: ./.desert-data)\n  \
+           -h, --help            Print this help message"
+    }
+
     /// Format the TCP socket bind address (`HOST:PORT`).
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
