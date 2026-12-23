@@ -3,15 +3,16 @@
 //! Computes per-player [`PlayerAimStats`] from normalized firearm shots,
 //! hitgroup-tagged enemy damages, kills, and enemy spotting rising edges:
 //!
-//! - **Time to Damage (`avg_time_to_damage_ms`)**: Mean (10%-trimmed when
-//!   `>= 10` samples) elapsed milliseconds between an attacker newly spotting
-//!   an enemy (`ParsedSpottedEvent`) and landing the first firearm hit of that
-//!   engagement, filtered to `[40ms, 2500ms]` to exclude blind wallbang/smoke
-//!   spam and stale cross-map spots. Falls back to burst-start-to-first-hit
-//!   when a demo lacks spotting telemetry.
-//! - **Time to Kill (`avg_time_to_kill_ms`)**: Mean elapsed milliseconds from
-//!   the first firearm hit in a lethal engagement to the fatal kill tick
-//!   (instant 1-tap headshots and AWP one-shots cleanly record `0.0 ms`).
+//! - **Time to Damage (`avg_time_to_damage_ms`)**: Median elapsed milliseconds
+//!   between an attacker spotting an enemy (`ParsedSpottedEvent`, coalescing
+//!   brief `< 600ms` radar-mask flickers) and landing the first firearm hit of
+//!   that engagement, filtered to `[120ms, 2000ms]` to exclude blind wallbangs,
+//!   smoke spam, late radar-spot artifacts, and stale cross-map spots. Returns
+//!   `None` when no spotting telemetry is available.
+//! - **Time to Kill (`avg_time_to_kill_ms`)**: Median elapsed milliseconds from
+//!   the same enemy-spotted engagement start to the fatal firearm kill tick
+//!   (so instant 1-taps / AWP kills record their full spotted-to-kill latency
+//!   rather than `0ms`, and multi-hit sprays include follow-up shot duration).
 //! - **Shot Accuracy %**, **Head Accuracy %**, **Headshot Kill %**,
 //!   **First-Bullet Accuracy %**, **Counter-Strafe %** (CS2 34% accurate
 //!   movement-speed rule + grounded check), **Avg Damage per Shot**, and
@@ -27,15 +28,19 @@ use crate::rating::round2;
 /// the same combat engagement.
 const ENGAGEMENT_GAP_MS: f64 = 2500.0;
 
-/// Minimum spotted-to-damage interval (ms) retained in TTD (filters 0ms
-/// simultaneous-tick artifacts and blind wallbang/smoke spam).
-const MIN_TTD_MS: f64 = 40.0;
+/// Minimum spotted-to-damage interval (ms) retained in TTD/TTK (filters blind
+/// prefires, wallbang/smoke hits, and late server radar-spot bit updates).
+const MIN_TTD_MS: f64 = 120.0;
 
-/// Maximum spotted-to-damage interval (ms) retained in TTD (filters stale
-/// cross-map spots / late flanks).
-const MAX_TTD_MS: f64 = 2500.0;
+/// Maximum spotted-to-damage interval (ms) retained in TTD/TTK (filters stale
+/// cross-map spots and long trigger-discipline holds).
+const MAX_TTD_MS: f64 = 2000.0;
 
-/// Maximum span (ms) tracked backwards from a kill tick for Time to Kill.
+/// Coalescing window (ms) for consecutive spotted rising edges on the same
+/// target so brief cover/radar-mask micro-flickers do not reset the timer.
+const SPOT_DEBOUNCE_MS: f64 = 600.0;
+
+/// Maximum span (ms) tracked from engagement spot to kill tick for Time to Kill.
 const MAX_TTK_MS: f64 = 4000.0;
 
 /// Minimum pause (ms) between firearm shots to treat the next shot as a fresh
@@ -151,7 +156,6 @@ struct AimAccum {
     headshot_kills: u32,
     hitgroups: HitgroupBreakdown,
     spotted_ttd_ms: Vec<f64>,
-    fallback_ttd_ms: Vec<f64>,
     ttk_ms: Vec<f64>,
 }
 
@@ -174,13 +178,14 @@ pub(crate) fn compute_aim_stats(
     };
     let ms_per_tick = 1000.0 / tickrate;
     let engagement_gap_ticks = ((ENGAGEMENT_GAP_MS / 1000.0) * tickrate).round() as i32;
+    let max_ttd_ticks = ((MAX_TTD_MS / 1000.0) * tickrate).round() as i32;
+    let spot_debounce_ticks = ((SPOT_DEBOUNCE_MS / 1000.0) * tickrate).round() as i32;
     let max_ttk_ticks = ((MAX_TTK_MS / 1000.0) * tickrate).round() as i32;
     let burst_reset_ticks = ((BURST_RESET_MS / 1000.0) * tickrate).round() as i32;
 
     let mut accums: Vec<AimAccum> = (0..n_players)
         .map(|_| AimAccum {
             spotted_ttd_ms: Vec::with_capacity(parsed.rounds.len()),
-            fallback_ttd_ms: Vec::with_capacity(parsed.rounds.len()),
             ttk_ms: Vec::with_capacity(parsed.rounds.len()),
             ..AimAccum::default()
         })
@@ -235,7 +240,6 @@ pub(crate) fn compute_aim_stats(
         }
 
         // 2. Index enemy spotting rising edges by (spotter_idx, spotted_idx).
-        let has_spotted_telemetry = !round.spotted_events.is_empty();
         for sp in &round.spotted_events {
             let (Some(&spotter_idx), Some(&spotted_idx)) = (
                 id_to_idx.get(sp.spotter_steam_id.as_str()),
@@ -339,8 +343,9 @@ pub(crate) fn compute_aim_stats(
 
         // 5. Compute Time to Damage (TTD) per engagement for each (attacker, victim) pair.
         for (&(att_idx, vic_idx), dmg_ticks) in &pair_dmg_ticks {
-            let spot_ticks = pair_spot_ticks.get(&(att_idx, vic_idx));
-            let att_shots = &shot_ticks_by_player[att_idx];
+            let Some(spots) = pair_spot_ticks.get(&(att_idx, vic_idx)) else {
+                continue;
+            };
 
             let mut prev_eng_end_tick: Option<i32> = None;
             let mut idx = 0;
@@ -355,38 +360,17 @@ pub(crate) fn compute_aim_stats(
                 }
                 let eng_end_tick = dmg_ticks[end_idx];
 
-                if let Some(spots) = spot_ticks {
-                    // Latest spotted rising edge at or before the first hit of this engagement.
-                    let pos = spots.partition_point(|&t| t <= first_dmg_tick);
-                    if let Some(spot_idx) = pos.checked_sub(1) {
-                        let spot_tick = spots[spot_idx];
-                        let fresh_spot = prev_eng_end_tick
-                            .map(|prev_end| spot_tick > prev_end)
-                            .unwrap_or(true);
-                        if fresh_spot {
-                            let delta_ms =
-                                f64::from(first_dmg_tick.saturating_sub(spot_tick)) * ms_per_tick;
-                            if (MIN_TTD_MS..=MAX_TTD_MS).contains(&delta_ms) {
-                                accums[att_idx].spotted_ttd_ms.push(delta_ms);
-                            }
-                        }
-                    }
-                } else if !has_spotted_telemetry && !att_shots.is_empty() {
-                    // Fallback when a demo has no spotted telemetry: burst-start-to-first-damage.
-                    let pos = att_shots.partition_point(|&t| t <= first_dmg_tick);
-                    if let Some(mut s_idx) = pos.checked_sub(1) {
-                        while s_idx > 0
-                            && att_shots[s_idx].saturating_sub(att_shots[s_idx - 1])
-                                < burst_reset_ticks
-                        {
-                            s_idx -= 1;
-                        }
-                        let burst_start_tick = att_shots[s_idx];
-                        let delta_ms = f64::from(first_dmg_tick.saturating_sub(burst_start_tick))
-                            * ms_per_tick;
-                        if (0.0..=MAX_TTD_MS).contains(&delta_ms) {
-                            accums[att_idx].fallback_ttd_ms.push(delta_ms);
-                        }
+                if let Some(spot_tick) = find_engagement_spot_tick(
+                    spots,
+                    first_dmg_tick,
+                    prev_eng_end_tick,
+                    spot_debounce_ticks,
+                    max_ttd_ticks,
+                ) {
+                    let delta_ms =
+                        f64::from(first_dmg_tick.saturating_sub(spot_tick)) * ms_per_tick;
+                    if (MIN_TTD_MS..=MAX_TTD_MS).contains(&delta_ms) {
+                        accums[att_idx].spotted_ttd_ms.push(delta_ms);
                     }
                 }
 
@@ -395,7 +379,7 @@ pub(crate) fn compute_aim_stats(
             }
         }
 
-        // 6. Process enemy kills for HS Kill % and Time to Kill (TTK).
+        // 6. Process enemy kills for HS Kill % and Time to Kill (TTK: spotted -> kill).
         sorted_kills.clear();
         sorted_kills.extend(round.kills.iter());
         sorted_kills.sort_by_key(|k| k.tick);
@@ -431,8 +415,14 @@ pub(crate) fn compute_aim_stats(
                 continue;
             }
 
-            // Walk backwards through attacker -> victim hits in the lethal engagement.
+            let Some(spots) = pair_spot_ticks.get(&(att_idx, vic_idx)) else {
+                continue;
+            };
+
+            // Walk backwards through attacker -> victim hits in the lethal engagement to find
+            // both the first hit of the lethal fight and the end of any prior separated fight.
             let mut first_hit_tick = kill.tick;
+            let mut prev_eng_end_tick: Option<i32> = None;
             if let Some(dmg_ticks) = pair_dmg_ticks.get(&(att_idx, vic_idx)) {
                 let end_pos = dmg_ticks.partition_point(|&t| t <= kill.tick);
                 let mut anchor = kill.tick;
@@ -443,12 +433,27 @@ pub(crate) fn compute_aim_stats(
                         first_hit_tick = t;
                         anchor = t;
                     } else {
+                        prev_eng_end_tick = Some(t);
                         break;
                     }
                 }
             }
-            let ttk_ms = f64::from(kill.tick.saturating_sub(first_hit_tick).max(0)) * ms_per_tick;
-            accums[att_idx].ttk_ms.push(ttk_ms);
+
+            if let Some(spot_tick) = find_engagement_spot_tick(
+                spots,
+                first_hit_tick,
+                prev_eng_end_tick,
+                spot_debounce_ticks,
+                max_ttd_ticks,
+            ) {
+                let ttd_ms = f64::from(first_hit_tick.saturating_sub(spot_tick)) * ms_per_tick;
+                let ttk_ms = f64::from(kill.tick.saturating_sub(spot_tick)) * ms_per_tick;
+                if (MIN_TTD_MS..=MAX_TTD_MS).contains(&ttd_ms)
+                    && (MIN_TTD_MS..=MAX_TTK_MS).contains(&ttk_ms)
+                {
+                    accums[att_idx].ttk_ms.push(ttk_ms);
+                }
+            }
         }
     }
 
@@ -488,16 +493,13 @@ pub(crate) fn compute_aim_stats(
         };
 
         let avg_time_to_damage_ms = if !acc.spotted_ttd_ms.is_empty() {
-            Some(round1(trimmed_mean(&mut acc.spotted_ttd_ms)))
-        } else if !acc.fallback_ttd_ms.is_empty() {
-            Some(round1(trimmed_mean(&mut acc.fallback_ttd_ms)))
+            Some(round1(median(&mut acc.spotted_ttd_ms)))
         } else {
             None
         };
 
         let avg_time_to_kill_ms = if !acc.ttk_ms.is_empty() {
-            let sum: f64 = acc.ttk_ms.iter().sum();
-            Some(round1(sum / acc.ttk_ms.len() as f64))
+            Some(round1(median(&mut acc.ttk_ms)))
         } else {
             None
         };
@@ -546,6 +548,39 @@ pub(crate) fn compute_aim_stats(
     out
 }
 
+/// Locate the start tick of the enemy-spotted encounter leading up to `first_dmg_tick`.
+///
+/// Walks backwards across consecutive rising edges separated by at most `debounce_ticks`
+/// so brief cover/radar-mask flickers do not artificially reset the spotting clock, while
+/// stopping before `prev_eng_end_tick` and respecting `max_ttd_ticks`.
+fn find_engagement_spot_tick(
+    spots: &[i32],
+    first_dmg_tick: i32,
+    prev_eng_end_tick: Option<i32>,
+    debounce_ticks: i32,
+    max_ttd_ticks: i32,
+) -> Option<i32> {
+    let pos = spots.partition_point(|&t| t <= first_dmg_tick);
+    let mut idx = pos.checked_sub(1)?;
+    if prev_eng_end_tick.is_some_and(|prev_end| spots[idx] <= prev_end) {
+        return None;
+    }
+    while idx > 0 {
+        let prev = spots[idx - 1];
+        if prev_eng_end_tick.is_some_and(|prev_end| prev <= prev_end) {
+            break;
+        }
+        if spots[idx].saturating_sub(prev) <= debounce_ticks
+            && first_dmg_tick.saturating_sub(prev) <= max_ttd_ticks
+        {
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(spots[idx])
+}
+
 /// Checks whether a sorted slice of hit ticks contains a hit on `shot_tick`
 /// (with `+1` tick tolerance for subtick event ordering).
 #[inline]
@@ -558,21 +593,18 @@ fn hit_matches_shot_tick(sorted_hits: &[i32], shot_tick: i32) -> bool {
     }
 }
 
-/// Computes a 10% trimmed mean when `samples.len() >= 10` (or arithmetic mean
-/// for smaller sample sizes) to guard against single-fight outliers.
-fn trimmed_mean(samples: &mut [f64]) -> f64 {
+/// Computes the statistical median of `samples` (robust against single-fight outliers).
+fn median(samples: &mut [f64]) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let trim = if samples.len() >= 10 {
-        samples.len() / 10
+    let mid = samples.len() / 2;
+    if samples.len().is_multiple_of(2) {
+        (samples[mid - 1] + samples[mid]) * 0.5
     } else {
-        0
-    };
-    let slice = &samples[trim..samples.len() - trim];
-    let sum: f64 = slice.iter().sum();
-    sum / slice.len() as f64
+        samples[mid]
+    }
 }
 
 #[cfg(test)]
@@ -599,9 +631,19 @@ mod tests {
     }
 
     #[test]
-    fn trimmed_mean_drops_extreme_tails_when_enough_samples() {
-        let mut s = vec![50.0, 480.0, 490.0, 500.0, 510.0, 520.0, 505.0, 495.0, 500.0, 2400.0];
-        let avg = trimmed_mean(&mut s);
-        assert!((avg - 500.0).abs() < 1e-6, "got {}", avg);
+    fn median_ignores_single_fight_outliers() {
+        let mut odd = vec![150.0, 480.0, 500.0, 520.0, 1900.0];
+        assert!((median(&mut odd) - 500.0).abs() < 1e-6);
+
+        let mut even = vec![150.0, 490.0, 510.0, 1900.0];
+        assert!((median(&mut even) - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_debounce_coalesces_brief_cover_flickers_but_stops_at_stale_spots() {
+        // Stale spot at tick 100 (long ago), fresh encounter at 1000, brief flicker re-spot at 1018, hit at 1032.
+        let spots = [100, 1000, 1018];
+        let found = find_engagement_spot_tick(&spots, 1032, None, 38, 128);
+        assert_eq!(found, Some(1000));
     }
 }

@@ -523,10 +523,10 @@ mod tests {
         assert_eq!(a1.hitgroups.legs, 0);
         assert_eq!(a1.head_accuracy_percent, 50.0);
         assert_eq!(a1.headshot_kill_percent, 100.0);
-        // TTD: 500.0ms (b1) and 375.0ms (b3), stale 6.3s spot on b2 filtered -> avg 437.5ms!
+        // TTD: 500.0ms (b1) and 375.0ms (b3), stale 6.3s spot on b2 filtered -> median 437.5ms!
         assert_eq!(a1.avg_time_to_damage_ms, Some(437.5));
-        // TTK: 250.0ms (b1) and 0.0ms (b3 1-tap) -> avg 125.0ms!
-        assert_eq!(a1.avg_time_to_kill_ms, Some(125.0));
+        // TTK (spotted -> kill): 750.0ms (b1: 500ms TTD + 250ms spray) and 375.0ms (b3 1-tap) -> median 562.5ms!
+        assert_eq!(a1.avg_time_to_kill_ms, Some(562.5));
         // Counter-strafe: 4 of 6 firearm shots (2000, 2016, 2506, 2800; 2006 moving, 2500 jumping) -> 66.67%
         assert_eq!(a1.counter_strafe_percent, Some(66.67));
         // First-bullet accuracy: 3 bursts (2000 hit, 2500 miss, 2800 hit) -> 2/3 = 66.67%
@@ -602,10 +602,17 @@ mod tests {
             );
             let ttk = aim.avg_time_to_kill_ms.expect("sample TTK present");
             assert!(
-                (0.0..=550.0).contains(&ttk),
+                (380.0..=1100.0).contains(&ttk),
                 "{} avg_time_to_kill_ms={}",
                 aim.name,
                 ttk
+            );
+            assert!(
+                ttk >= ttd - 40.0,
+                "{} expected TTK ({}) >= TTD ({})",
+                aim.name,
+                ttk,
+                ttd
             );
             let cs_pct = aim.counter_strafe_percent.expect("sample counter-strafe present");
             assert!(
@@ -692,10 +699,9 @@ mod tests {
     }
 
     #[test]
-    fn aim_stats_deduplicates_collateral_ticks_and_supports_burst_fallback_ttd() {
-        // No spotted_events in this round -> TTD falls back to burst-start-to-first-damage.
+    fn aim_stats_deduplicates_collateral_ticks_and_requires_spotted_telemetry() {
+        // No spotted_events in this round -> TTD and TTK cleanly return None (no bogus 0ms burst fallback).
         // 1 AWP shot at tick 2000 collaterals BOTH b1 and b2 on the same tick (1 shot fired, 1 shot hit, <= 100%).
-        // 1 rifle burst starting at tick 2500 (miss) then hitting b3 at tick 2508 (8 ticks = 125.0ms).
         let round = ParsedRound {
             round_number: 1,
             ct_team: TeamId::A,
@@ -750,14 +756,15 @@ mod tests {
         assert_eq!(a1.hitgroups.chest, 1);
         assert_eq!(a1.hitgroups.stomach, 1);
         assert_eq!(a1.counter_strafe_percent, None); // Velocity absent -> None
-        assert_eq!(a1.avg_time_to_kill_ms, Some(0.0));
+        assert_eq!(a1.avg_time_to_damage_ms, None);
+        assert_eq!(a1.avg_time_to_kill_ms, None);
 
         let a2 = analysis.aim_stats.iter().find(|p| p.steam_id == "a2").unwrap();
         assert_eq!(a2.shots_fired, 2);
         assert_eq!(a2.shots_hit, 1);
         assert_eq!(a2.first_bullet_accuracy_percent, 0.0);
-        // Fallback TTD: burst started at 2500, first hit at 2508 -> 8 / 64 * 1000 = 125.0ms!
-        assert_eq!(a2.avg_time_to_damage_ms, Some(125.0));
+        assert_eq!(a2.avg_time_to_damage_ms, None);
+        assert_eq!(a2.avg_time_to_kill_ms, None);
     }
 
     #[test]

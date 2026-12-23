@@ -91,13 +91,13 @@ const AIM_COLUMNS = [
     key: 'avgTimeToDamageMs',
     label: 'Time to Damage',
     defaultDir: 'asc',
-    tip: 'Average reaction time (ms) from spotting an enemy to landing your first hit. Lower is faster.',
+    tip: 'Median time (ms) from spotting an enemy to landing your first hit. Lower is faster.',
   },
   {
     key: 'avgTimeToKillMs',
     label: 'Time to Kill',
     defaultDir: 'asc',
-    tip: 'Average time (ms) from your first hit on an enemy until finishing the kill. Lower is faster (0 ms = instant 1-tap).',
+    tip: 'Median time (ms) from spotting an enemy to finishing the kill. Lower is faster.',
   },
   {
     key: 'headAccuracyPercent',
@@ -1545,7 +1545,7 @@ function renderAimStats() {
 
   const renderRow = (entry, showTeamTag) => {
     const ttdCls = msSpeedClass(entry.avgTimeToDamageMs, 510, 680);
-    const ttkCls = msSpeedClass(entry.avgTimeToKillMs, 260, 460);
+    const ttkCls = msSpeedClass(entry.avgTimeToKillMs, 650, 880);
     const shotTitle = `${entry.shotsHit} hits / ${entry.shotsFired} shots fired`;
     const headTitle = `${entry.headHits} head hits / ${entry.hitgroups.total} total hits`;
 

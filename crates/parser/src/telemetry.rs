@@ -74,6 +74,37 @@ impl TelemetryKeys {
         let pkey = |name: &str| pawn_ser.and_then(|s| s.resolve_field_key(name));
         let ckey = |name: &str| ctrl_ser.and_then(|s| s.resolve_field_key(name));
 
+        // CS2 Source 2 demos expose `m_bSpottedByMask` directly on `CCSPlayerPawn`
+        // (`m_bSpottedByMask.0` / `.1`), while older or nested schemas may prefix
+        // `m_entitySpottedState.`. Try all known paths and fall back to scanning the
+        // serializer's field table by `var_name`.
+        let mut mask0 = pkey("m_bSpottedByMask.0")
+            .or_else(|| pkey("m_entitySpottedState.m_bSpottedByMask.0"))
+            .or_else(|| pkey("m_bSpottedByMask"))
+            .or_else(|| pkey("m_entitySpottedState.m_bSpottedByMask"));
+        let mut mask1 = pkey("m_bSpottedByMask.1")
+            .or_else(|| pkey("m_entitySpottedState.m_bSpottedByMask.1"));
+
+        if mask0.is_none() {
+            if let Some(ser) = pawn_ser {
+                for field in &ser.fields {
+                    if field.var_name == "m_bSpottedByMask" {
+                        let base = match field.send_node.as_deref().filter(|n| !n.is_empty()) {
+                            Some(node) => format!("{node}.m_bSpottedByMask"),
+                            None => "m_bSpottedByMask".to_string(),
+                        };
+                        mask0 = ser
+                            .resolve_field_key(&format!("{base}.0"))
+                            .or_else(|| ser.resolve_field_key(&base));
+                        mask1 = ser.resolve_field_key(&format!("{base}.1"));
+                        if mask0.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         Self {
             pawn_class_id: ctx.class_info().id_of(PLAYER_PAWN_CLASS).unwrap_or(-1),
             pawn_team: pkey("m_iTeamNum"),
@@ -84,10 +115,7 @@ impl TelemetryKeys {
             pawn_vel_y: pkey("m_vecVelocity.m_vecY"),
             pawn_flags: pkey("m_fFlags"),
             pawn_health: pkey("m_iHealth"),
-            pawn_spotted_mask: [
-                pkey("m_entitySpottedState.m_bSpottedByMask.0"),
-                pkey("m_entitySpottedState.m_bSpottedByMask.1"),
-            ],
+            pawn_spotted_mask: [mask0, mask1],
             ctrl_steamid: ckey("m_steamID"),
             ctrl_name: ckey("m_iszPlayerName"),
             ctrl_team: ckey("m_iTeamNum"),
@@ -107,6 +135,9 @@ impl TelemetryKeys {
 
     #[inline]
     fn read_spotted_mask(&self, pawn: &Entity) -> u64 {
+        if self.pawn_spotted_mask[1].is_none() {
+            return pawn.get_u64(self.pawn_spotted_mask[0]).unwrap_or(0);
+        }
         let low = u64::from(pawn.get_u32(self.pawn_spotted_mask[0]));
         let high = u64::from(pawn.get_u32(self.pawn_spotted_mask[1]));
         low | (high << 32)
@@ -201,8 +232,12 @@ pub(crate) fn extract_tick_telemetry(
                 "m_vecVelocity.m_vecY".to_string(),
                 "m_fFlags".to_string(),
                 "m_iHealth".to_string(),
+                "m_bSpottedByMask.0".to_string(),
+                "m_bSpottedByMask.1".to_string(),
+                "m_bSpottedByMask".to_string(),
                 "m_entitySpottedState.m_bSpottedByMask.0".to_string(),
                 "m_entitySpottedState.m_bSpottedByMask.1".to_string(),
+                "m_entitySpottedState.m_bSpottedByMask".to_string(),
             ],
         ),
         (
