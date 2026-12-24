@@ -249,6 +249,8 @@ pub struct ParsedRound {
     pub spotted_events: Vec<ParsedSpottedEvent>,
     pub flashes: Vec<ParsedFlash>,
     pub bomb_events: Vec<ParsedBombEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<RoundReplay>,
 }
 
 /// Complete normalized match extracted from a CS2 Source 2 demo file.
@@ -416,6 +418,109 @@ pub struct RoundAnalysis {
     pub mvp_swing_percent: f64,
     pub win_prob_timeline: Vec<WinProbPoint>,
     pub events: Vec<RoundSwingEvent>,
+    /// Compact 2D positional & tactical replay timeline for this round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<RoundReplay>,
+}
+
+/// Bitmask flags packed into each [`ReplayFrame`] player tuple (`p[i][6]`).
+pub const REPLAY_FLAG_ALIVE: i32 = 1 << 0;
+pub const REPLAY_FLAG_HAS_BOMB: i32 = 1 << 1;
+pub const REPLAY_FLAG_DEFUSING: i32 = 1 << 2;
+pub const REPLAY_FLAG_SCOPED: i32 = 1 << 3;
+pub const REPLAY_FLAG_FLASHED: i32 = 1 << 4;
+
+/// Compact per-round 2D tactical replay payload rendered in the Rounds tab.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoundReplay {
+    /// Total replay timeline duration in seconds (freeze-end to round end).
+    pub duration_seconds: f64,
+    /// Ordered roster of players participating in this round (indexed `0..N`).
+    pub players: Vec<ReplayPlayer>,
+    /// Chronological position/status frames sampled at ~4 Hz.
+    pub frames: Vec<ReplayFrame>,
+    /// Bomb actions (pickup, drop, plant, defuse, explode) with world positions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bomb_events: Vec<ReplayBombAction>,
+    /// Utility detonations & active windows (smokes, molotovs, HEs, flashes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utilities: Vec<ReplayUtility>,
+    /// Spatial kill markers (attacker -> victim coordinates) for tracers & death icons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kills: Vec<ReplayKill>,
+}
+
+/// Static per-round player identity referenced by index inside [`ReplayFrame`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayPlayer {
+    pub steam_id: String,
+    pub name: String,
+    pub side: Side,
+}
+
+/// Single sampled timestamp of player positions & status during a round.
+///
+/// Each element of `p` is a compact 7-tuple:
+/// `[player_idx, x, y, z, yaw_deg, hp, flags]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayFrame {
+    /// Seconds elapsed since freeze-time ended.
+    pub t: f64,
+    /// Compact player states `[player_idx, x, y, z, yaw_deg, hp, flags]`.
+    pub p: Vec<[i32; 7]>,
+}
+
+/// Bomb state transition rendered on the 2D radar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayBombAction {
+    pub t: f64,
+    /// One of `"pickup"`, `"drop"`, `"plant"`, `"defuse"`, `"explode"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+}
+
+/// Tactical utility effect rendered on the 2D radar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayUtility {
+    /// One of `"smoke"`, `"molotov"`, `"he"`, `"flash"`.
+    pub kind: String,
+    pub start_t: f64,
+    pub end_t: f64,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+/// Spatial kill marker connecting attacker and victim positions on the 2D radar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayKill {
+    pub t: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attacker_idx: Option<usize>,
+    pub victim_idx: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ay: Option<i32>,
+    pub vx: i32,
+    pub vy: i32,
+    pub weapon: String,
+    pub headshot: bool,
 }
 
 /// Single point on a round's CT win-probability timeline.
@@ -655,6 +760,21 @@ mod tests {
                     actor_swing_percent: 18.0,
                     target_swing_percent: -18.0,
                 }],
+                replay: Some(RoundReplay {
+                    duration_seconds: 24.5,
+                    players: vec![ReplayPlayer {
+                        steam_id: "76561198000000001".into(),
+                        name: "s1mple".into(),
+                        side: Side::Ct,
+                    }],
+                    frames: vec![ReplayFrame {
+                        t: 0.0,
+                        p: vec![[0, -1200, 420, -168, 90, 100, REPLAY_FLAG_ALIVE]],
+                    }],
+                    bomb_events: vec![],
+                    utilities: vec![],
+                    kills: vec![],
+                }),
             }],
         };
 

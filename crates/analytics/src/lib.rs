@@ -173,6 +173,7 @@ mod tests {
                     site: Some("A".to_string()),
                 },
             ],
+            replay: None,
         };
 
         let parsed = ParsedMatch {
@@ -268,6 +269,7 @@ mod tests {
             spotted_events: vec![],
             flashes: vec![],
             bomb_events: vec![],
+            replay: None,
         };
 
         let parsed = ParsedMatch {
@@ -377,6 +379,7 @@ mod tests {
                     site: Some("A".to_string()),
                 },
             ],
+            replay: None,
         };
 
         let parsed = ParsedMatch {
@@ -491,6 +494,7 @@ mod tests {
             ],
             flashes: vec![],
             bomb_events: vec![],
+            replay: None,
         };
 
         let parsed = ParsedMatch {
@@ -743,6 +747,7 @@ mod tests {
             ],
             flashes: vec![],
             bomb_events: vec![],
+            replay: None,
         };
 
         let parsed = ParsedMatch {
@@ -801,6 +806,7 @@ mod tests {
             spotted_events: vec![],
             flashes: vec![],
             bomb_events: vec![],
+            replay: None,
         };
 
         let parsed = ParsedMatch {
@@ -888,6 +894,7 @@ mod tests {
             spotted_events: vec![],
             flashes: vec![],
             bomb_events: vec![],
+            replay: None,
         };
 
         let parsed = ParsedMatch {
@@ -961,5 +968,186 @@ mod tests {
             t_sum
         );
         assert!((ct_sum + t_sum).abs() <= 0.1, "expected zero-sum, got {}", ct_sum + t_sum);
+    }
+
+    #[test]
+    fn sample_match_replays_have_valid_mirage_coords_sync_and_compact_json() {
+        let parsed = generate_sample_match();
+        let analysis = analyze_sample_match();
+
+        assert_eq!(analysis.rounds.len(), 24);
+        assert_eq!(parsed.rounds.len(), 24);
+
+        // de_mirage overview transform: pos_x = -3230, pos_y = 1713, scale = 5.0 (1024x1024).
+        let is_valid_mirage_xy = |x: i32, y: i32| -> bool {
+            let px = (f64::from(x) - (-3230.0)) / 5.0;
+            let py = (1713.0 - f64::from(y)) / 5.0;
+            (0.0..=1024.0).contains(&px) && (0.0..=1024.0).contains(&py)
+        };
+
+        let mut total_alive_to_dead_transitions = 0usize;
+        let mut rounds_with_bomb_events = 0usize;
+
+        for (parsed_round, analyzed_round) in parsed.rounds.iter().zip(analysis.rounds.iter()) {
+            // stats.rs must pass ParsedRound.replay straight through onto RoundAnalysis.replay.
+            assert_eq!(analyzed_round.replay, parsed_round.replay);
+
+            let replay = analyzed_round
+                .replay
+                .as_ref()
+                .expect("every sample round must include 2D replay payload");
+
+            assert_eq!(replay.players.len(), 10);
+            assert!(
+                replay.frames.len() >= 40,
+                "round {} expected 2 Hz frames, got {}",
+                analyzed_round.round_number,
+                replay.frames.len()
+            );
+            assert!(
+                replay.utilities.len() >= 2,
+                "round {} expected >= 2 utilities, got {}",
+                analyzed_round.round_number,
+                replay.utilities.len()
+            );
+
+            // Verify every frame's timestamp is monotonic, coordinates lie inside de_mirage,
+            // and track alive -> dead transitions + C4 carrier flag.
+            let mut prev_t = -1.0_f64;
+            let mut saw_alive = [false; 10];
+            let mut saw_dead = [false; 10];
+            let mut saw_has_bomb = false;
+
+            for frame in &replay.frames {
+                assert!(
+                    frame.t >= prev_t,
+                    "round {} non-monotonic frame t={} < {}",
+                    analyzed_round.round_number,
+                    frame.t,
+                    prev_t
+                );
+                prev_t = frame.t;
+                assert!(!frame.p.is_empty());
+
+                for tuple in &frame.p {
+                    let idx = tuple[0] as usize;
+                    let (x, y, _z, yaw, hp, flags) =
+                        (tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6]);
+                    assert!(idx < 10);
+                    assert!(
+                        is_valid_mirage_xy(x, y),
+                        "round {} invalid mirage frame coord ({}, {})",
+                        analyzed_round.round_number,
+                        x,
+                        y
+                    );
+                    assert!((-180..=180).contains(&yaw), "yaw out of range: {}", yaw);
+                    assert!((0..=100).contains(&hp), "hp out of range: {}", hp);
+
+                    if (flags & REPLAY_FLAG_ALIVE) != 0 {
+                        saw_alive[idx] = true;
+                        assert!(hp >= 1, "alive player must have hp >= 1");
+                    } else {
+                        saw_dead[idx] = true;
+                        assert_eq!(hp, 0, "dead player must have hp == 0");
+                    }
+                    if (flags & REPLAY_FLAG_HAS_BOMB) != 0 {
+                        assert_eq!(replay.players[idx].side, Side::T);
+                        saw_has_bomb = true;
+                    }
+                }
+            }
+
+            assert!(
+                saw_alive.iter().all(|&a| a),
+                "round {} every player must start alive",
+                analyzed_round.round_number
+            );
+            assert!(
+                saw_has_bomb,
+                "round {} must track C4 carrier with REPLAY_FLAG_HAS_BOMB",
+                analyzed_round.round_number
+            );
+
+            // Synchronized kills: every ParsedKill appears in replay.kills with valid Mirage coords,
+            // matching weapon & headshot, and triggers an alive -> dead transition in frames.
+            assert_eq!(
+                replay.kills.len(),
+                parsed_round.kills.len(),
+                "round {} kill count mismatch",
+                analyzed_round.round_number
+            );
+            for (rk, pk) in replay.kills.iter().zip(parsed_round.kills.iter()) {
+                assert_eq!(rk.weapon, pk.weapon);
+                assert_eq!(rk.headshot, pk.headshot);
+                assert_eq!(replay.players[rk.victim_idx].steam_id, pk.victim_steam_id);
+                assert!(
+                    saw_alive[rk.victim_idx] && saw_dead[rk.victim_idx],
+                    "round {} victim {} must transition alive -> dead in frames",
+                    analyzed_round.round_number,
+                    replay.players[rk.victim_idx].name
+                );
+                total_alive_to_dead_transitions += 1;
+
+                assert!(
+                    is_valid_mirage_xy(rk.vx, rk.vy),
+                    "round {} invalid kill victim coord ({}, {})",
+                    analyzed_round.round_number,
+                    rk.vx,
+                    rk.vy
+                );
+                if let (Some(ai), Some(ax), Some(ay)) = (rk.attacker_idx, rk.ax, rk.ay) {
+                    assert_eq!(
+                        Some(replay.players[ai].steam_id.as_str()),
+                        pk.attacker_steam_id.as_deref()
+                    );
+                    assert!(
+                        is_valid_mirage_xy(ax, ay),
+                        "round {} invalid kill attacker coord ({}, {})",
+                        analyzed_round.round_number,
+                        ax,
+                        ay
+                    );
+                }
+            }
+
+            // Synchronized bomb events: planted/defused/exploded rounds match replay.bomb_events.
+            if analyzed_round.bomb_planted {
+                rounds_with_bomb_events += 1;
+                let plant = replay
+                    .bomb_events
+                    .iter()
+                    .find(|b| b.kind == "plant")
+                    .expect("planted round must emit replay plant event");
+                assert!(is_valid_mirage_xy(plant.x.unwrap(), plant.y.unwrap()));
+            }
+            if analyzed_round.bomb_defused {
+                assert!(
+                    replay.bomb_events.iter().any(|b| b.kind == "defuse"),
+                    "defused round {} must emit replay defuse event",
+                    analyzed_round.round_number
+                );
+            }
+            for u in &replay.utilities {
+                assert!(
+                    matches!(u.kind.as_str(), "smoke" | "molotov" | "he" | "flash"),
+                    "unexpected utility kind {}",
+                    u.kind
+                );
+                assert!(u.end_t >= u.start_t);
+                assert!(is_valid_mirage_xy(u.x, u.y));
+            }
+        }
+
+        assert!(total_alive_to_dead_transitions >= 120);
+        assert!(rounds_with_bomb_events >= 10);
+
+        // Verify /api/sample raw JSON payload stays compact (< 800 KB).
+        let json = serde_json::to_string(&analysis).expect("serialize sample MatchAnalysis");
+        assert!(
+            json.len() < 800 * 1024,
+            "sample MatchAnalysis JSON too large: {} bytes (limit 819200)",
+            json.len()
+        );
     }
 }

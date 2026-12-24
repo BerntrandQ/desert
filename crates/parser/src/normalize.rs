@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use awpy::{Blind, BombEvent, Damage, Kill, Player, Shot};
 use cs2_core::{
     BombEventType, Hitgroup, ParsedBombEvent, ParsedDamage, ParsedFlash, ParsedKill, ParsedMatch,
-    ParsedPlayer, ParsedRound, ParsedShot, ParsedSpottedEvent, RoundEndReason, Side, TeamId,
+    ParsedPlayer, ParsedRound, ParsedShot, ParsedSpottedEvent, REPLAY_FLAG_ALIVE,
+    REPLAY_FLAG_HAS_BOMB, ReplayBombAction, ReplayFrame, ReplayKill, ReplayPlayer, ReplayUtility,
+    RoundEndReason, RoundReplay, Side, TeamId,
 };
 
 use crate::ParseError;
@@ -13,7 +15,7 @@ use crate::rounds::{
     CompetitiveRound, find_round_index, parse_side, resolve_stable_teams, resolve_team_name,
     side_for_team, ticks_to_round_seconds,
 };
-use crate::telemetry::{RawSpottedEvent, ShotKinematics, TickTelemetry};
+use crate::telemetry::{RawReplaySample, RawSpottedEvent, ShotKinematics, TickTelemetry};
 
 /// Raw demo metadata extracted alongside `awpy` datasets.
 #[derive(Debug, Clone)]
@@ -24,6 +26,18 @@ pub(crate) struct MatchMetadata {
     pub playback_time_seconds: Option<f64>,
     pub file_size_bytes: u64,
     pub parse_time_ms: u64,
+}
+
+/// Raw utility detonation/active window extracted from legacy game events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawUtilityEvent {
+    /// One of `"smoke"`, `"molotov"`, `"he"`, `"flash"`.
+    pub kind: &'static str,
+    pub start_tick: i32,
+    pub end_tick: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
 }
 
 /// Filter an optional SteamID64 (`Option<u64>`), treating `0` as absent (bot/world).
@@ -234,6 +248,453 @@ fn record_observation(
     }
 }
 
+/// Round a timestamp in seconds to 2 decimal places for compact JSON output.
+#[inline]
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Convert an optional finite world coordinate (`f32`) to an integer Hammer unit.
+#[inline]
+fn opt_coord(v: Option<f32>) -> Option<i32> {
+    v.filter(|x| x.is_finite()).map(|x| x.round() as i32)
+}
+
+/// Look up a player's `(x, y, z)` in a single `ReplayFrame` (whose `p` slice is sorted by `player_idx`).
+#[inline]
+fn frame_player_pos(frame: &ReplayFrame, player_idx: usize) -> Option<(i32, i32, i32)> {
+    let target = player_idx as i32;
+    let pos = frame.p.binary_search_by_key(&target, |t| t[0]).ok()?;
+    let tuple = frame.p[pos];
+    Some((tuple[1], tuple[2], tuple[3]))
+}
+
+/// Look up or linearly interpolate a player's `(x, y, z)` at `target_tick` from sampled frames.
+fn interpolate_player_pos(
+    frame_ticks: &[i32],
+    frames: &[ReplayFrame],
+    player_idx: usize,
+    target_tick: i32,
+) -> Option<(i32, i32, i32)> {
+    if frames.is_empty() {
+        return None;
+    }
+    let pos = frame_ticks.partition_point(|&t| t < target_tick);
+
+    // Exact tick match.
+    if pos < frames.len() && frame_ticks[pos] == target_tick {
+        if let Some(coords) = frame_player_pos(&frames[pos], player_idx) {
+            return Some(coords);
+        }
+    }
+
+    // Nearest frame strictly before `target_tick` containing `player_idx`.
+    let prev = (0..pos.min(frames.len())).rev().find_map(|i| {
+        frame_player_pos(&frames[i], player_idx).map(|coords| (frame_ticks[i], coords))
+    });
+
+    // Nearest frame at or after `target_tick` containing `player_idx`.
+    let next = (pos..frames.len()).find_map(|i| {
+        frame_player_pos(&frames[i], player_idx).map(|coords| (frame_ticks[i], coords))
+    });
+
+    match (prev, next) {
+        (Some((t0, (x0, y0, z0))), Some((t1, (x1, y1, z1)))) if t1 > t0 => {
+            let alpha = f64::from(target_tick - t0) / f64::from(t1 - t0);
+            let lerp = |a: i32, b: i32| (f64::from(a) + alpha * f64::from(b - a)).round() as i32;
+            Some((lerp(x0, x1), lerp(y0, y1), lerp(z0, z1)))
+        }
+        (Some((_, coords)), None) | (None, Some((_, coords))) => Some(coords),
+        (Some((_, coords)), Some(_)) => Some(coords),
+        (None, None) => None,
+    }
+}
+
+/// Determine who spawned carrying the C4 at `freeze_end_tick`, using pre-round freeze-time
+/// `bomb_pickup`/`bomb_dropped` events first and falling back to inferring from the round's
+/// first live bomb drop/plant action when freeze-time pickups were omitted.
+fn resolve_initial_bomb_carrier(
+    round_idx: usize,
+    comp_rounds: &[CompetitiveRound],
+    raw_bombs: &[BombEvent],
+    round_bombs: &[&BombEvent],
+    round_sides: &HashMap<u64, Side>,
+    tickrate: f64,
+) -> Option<u64> {
+    let comp = &comp_rounds[round_idx];
+    let safe_tickrate = if tickrate.is_finite() && tickrate > 0.0 {
+        tickrate
+    } else {
+        64.0
+    };
+    let prev_end = if round_idx == 0 {
+        0
+    } else {
+        comp_rounds[round_idx - 1].window_end_tick
+    };
+    let freeze_search_start =
+        prev_end.max(comp.live_start_tick.saturating_sub((60.0 * safe_tickrate) as i32));
+
+    let mut freeze_events: Vec<&BombEvent> = raw_bombs
+        .iter()
+        .filter(|b| b.tick >= freeze_search_start && b.tick < comp.live_start_tick)
+        .collect();
+    freeze_events.sort_by_key(|b| b.tick);
+
+    let mut carrier: Option<u64> = None;
+    for b in freeze_events {
+        match b.event.as_str() {
+            "pickup" => {
+                carrier = valid_steam_id(b.steamid);
+            }
+            "drop" => {
+                let dropper = valid_steam_id(b.steamid);
+                if dropper.is_none() || carrier == dropper {
+                    carrier = None;
+                }
+            }
+            "finish_plant" | "defuse" => {
+                carrier = None;
+            }
+            _ => {}
+        }
+    }
+
+    // Only accept a freeze-time carrier if they are on the T side this round.
+    carrier = carrier.filter(|sid| round_sides.get(sid).copied() != Some(Side::Ct));
+
+    if carrier.is_none() {
+        if let Some(first) = round_bombs.first() {
+            if matches!(
+                first.event.as_str(),
+                "drop" | "start_plant" | "interrupt_plant" | "finish_plant"
+            ) {
+                carrier = valid_steam_id(first.steamid)
+                    .filter(|sid| round_sides.get(sid).copied() != Some(Side::Ct));
+            }
+        }
+    }
+
+    carrier
+}
+
+/// Assemble a compact [`RoundReplay`] for one competitive round when position samples
+/// or spatial kill/bomb coordinates are available.
+#[allow(clippy::too_many_arguments)]
+fn build_round_replay(
+    round_idx: usize,
+    comp_rounds: &[CompetitiveRound],
+    duration_seconds: f64,
+    tickrate: f64,
+    ct_team: TeamId,
+    t_team: TeamId,
+    player_teams: &HashMap<u64, TeamId>,
+    player_names: &HashMap<u64, String>,
+    round_obs: &HashMap<u64, Side>,
+    round_samples: &mut [RawReplaySample],
+    round_kills: &[&Kill],
+    round_bombs: &[&BombEvent],
+    raw_bombs: &[BombEvent],
+    round_utilities: &mut [&RawUtilityEvent],
+    id_cache: &mut SteamIdCache,
+) -> Option<RoundReplay> {
+    let has_samples = !round_samples.is_empty();
+    let has_kill_coords = round_kills
+        .iter()
+        .any(|k| opt_coord(k.victim_x).is_some() && opt_coord(k.victim_y).is_some());
+    let has_bomb_coords = round_bombs
+        .iter()
+        .any(|b| opt_coord(b.x).is_some() && opt_coord(b.y).is_some());
+
+    if !has_samples && !has_kill_coords && !has_bomb_coords {
+        return None;
+    }
+
+    let comp = &comp_rounds[round_idx];
+
+    // Collect every player participating in this round with their round-specific side.
+    let mut round_sides: HashMap<u64, Side> = HashMap::with_capacity(12);
+    for sample in round_samples.iter() {
+        if sample.steam_id > 0 {
+            round_sides.entry(sample.steam_id).or_insert(sample.side);
+        }
+    }
+    for (&sid, &side) in round_obs {
+        round_sides.entry(sid).or_insert(side);
+    }
+    let resolve_side = |sid: u64, raw_side: Option<&str>| {
+        raw_side.and_then(parse_side).or_else(|| {
+            player_teams
+                .get(&sid)
+                .map(|&team| side_for_team(team, ct_team, t_team))
+        })
+    };
+    for k in round_kills {
+        if let Some(vid) = valid_steam_id(k.victim_steamid) {
+            if let Some(side) = resolve_side(vid, k.victim_side.as_deref()) {
+                round_sides.entry(vid).or_insert(side);
+            }
+        }
+        if let Some(aid) = valid_steam_id(k.attacker_steamid) {
+            if let Some(side) = resolve_side(aid, k.attacker_side.as_deref()) {
+                round_sides.entry(aid).or_insert(side);
+            }
+        }
+    }
+    for b in round_bombs {
+        if let Some(sid) = valid_steam_id(b.steamid) {
+            if let Some(side) = resolve_side(sid, None) {
+                round_sides.entry(sid).or_insert(side);
+            }
+        }
+    }
+
+    // Sort players: CT then T, alphabetical by display name (case-insensitive), tie-break SteamID.
+    let mut player_entries: Vec<(u64, ReplayPlayer)> = Vec::with_capacity(round_sides.len());
+    for (&sid, &side) in &round_sides {
+        let steam_id = id_cache.get(sid);
+        let name = player_names.get(&sid).cloned().unwrap_or_else(|| {
+            format!("Player {}", &steam_id[steam_id.len().saturating_sub(4)..])
+        });
+        player_entries.push((
+            sid,
+            ReplayPlayer {
+                steam_id,
+                name,
+                side,
+            },
+        ));
+    }
+    let side_rank = |s: Side| match s {
+        Side::Ct => 0u8,
+        Side::T => 1u8,
+    };
+    player_entries.sort_by(|a, b| {
+        (side_rank(a.1.side), a.1.name.to_ascii_lowercase(), &a.1.steam_id).cmp(&(
+            side_rank(b.1.side),
+            b.1.name.to_ascii_lowercase(),
+            &b.1.steam_id,
+        ))
+    });
+
+    let mut steam_to_idx: HashMap<u64, usize> = HashMap::with_capacity(player_entries.len());
+    let mut players: Vec<ReplayPlayer> = Vec::with_capacity(player_entries.len());
+    for (idx, (sid, rp)) in player_entries.into_iter().enumerate() {
+        steam_to_idx.insert(sid, idx);
+        players.push(rp);
+    }
+
+    // Group position/status samples by tick and apply REPLAY_FLAG_HAS_BOMB tracking.
+    round_samples.sort_by_key(|s| (s.tick, steam_to_idx.get(&s.steam_id).copied().unwrap_or(usize::MAX)));
+
+    let mut carrier = resolve_initial_bomb_carrier(
+        round_idx,
+        comp_rounds,
+        raw_bombs,
+        round_bombs,
+        &round_sides,
+        tickrate,
+    );
+    let mut bomb_cursor = 0usize;
+    let mut frame_ticks: Vec<i32> = Vec::new();
+    let mut frames: Vec<ReplayFrame> = Vec::new();
+
+    let mut i = 0usize;
+    while i < round_samples.len() {
+        let tick = round_samples[i].tick;
+        let mut j = i + 1;
+        while j < round_samples.len() && round_samples[j].tick == tick {
+            j += 1;
+        }
+
+        while bomb_cursor < round_bombs.len() && round_bombs[bomb_cursor].tick <= tick {
+            let b = round_bombs[bomb_cursor];
+            match b.event.as_str() {
+                "pickup" => {
+                    carrier = valid_steam_id(b.steamid);
+                }
+                "drop" => {
+                    let dropper = valid_steam_id(b.steamid);
+                    if dropper.is_none() || carrier == dropper {
+                        carrier = None;
+                    }
+                }
+                "finish_plant" | "defuse" => {
+                    carrier = None;
+                }
+                _ => {}
+            }
+            bomb_cursor += 1;
+        }
+
+        let mut tuples: Vec<[i32; 7]> = Vec::with_capacity(j - i);
+        for sample in &round_samples[i..j] {
+            let Some(&pidx) = steam_to_idx.get(&sample.steam_id) else {
+                continue;
+            };
+            let mut flags = sample.flags;
+            if (flags & REPLAY_FLAG_ALIVE) != 0 && carrier == Some(sample.steam_id) {
+                flags |= REPLAY_FLAG_HAS_BOMB;
+            }
+            let tuple = [
+                pidx as i32,
+                sample.x,
+                sample.y,
+                sample.z,
+                sample.yaw_deg,
+                sample.hp,
+                flags,
+            ];
+            if let Some(last) = tuples.last_mut() {
+                if last[0] == tuple[0] {
+                    *last = tuple;
+                    continue;
+                }
+            }
+            tuples.push(tuple);
+        }
+
+        if !tuples.is_empty() {
+            frame_ticks.push(tick);
+            frames.push(ReplayFrame {
+                t: round2(ticks_to_round_seconds(tick, comp.freeze_end_tick, tickrate)),
+                p: tuples,
+            });
+        }
+
+        i = j;
+    }
+
+    // Build bomb actions (pickup, drop, plant, defuse, explode) with nearest-player fallback.
+    let mut replay_bomb_events: Vec<ReplayBombAction> = Vec::with_capacity(round_bombs.len() + 1);
+    for b in round_bombs {
+        let kind = match b.event.as_str() {
+            "pickup" => "pickup",
+            "drop" => "drop",
+            "finish_plant" => "plant",
+            "defuse" => "defuse",
+            "explode" => "explode",
+            _ => continue,
+        };
+        let player_idx = valid_steam_id(b.steamid).and_then(|sid| steam_to_idx.get(&sid).copied());
+        let mut x = opt_coord(b.x);
+        let mut y = opt_coord(b.y);
+        let mut z = opt_coord(b.z);
+        if x.is_none() || y.is_none() {
+            if let Some((fx, fy, fz)) =
+                player_idx.and_then(|pidx| interpolate_player_pos(&frame_ticks, &frames, pidx, b.tick))
+            {
+                x = Some(fx);
+                y = Some(fy);
+                if z.is_none() {
+                    z = Some(fz);
+                }
+            }
+        }
+        replay_bomb_events.push(ReplayBombAction {
+            t: round2(ticks_to_round_seconds(b.tick, comp.freeze_end_tick, tickrate)),
+            kind: kind.to_string(),
+            player_idx,
+            x,
+            y,
+            z,
+            site: b.bombsite.clone(),
+        });
+    }
+
+    if comp.end_reason == RoundEndReason::BombExploded
+        && !replay_bomb_events.iter().any(|e| e.kind == "explode")
+    {
+        let planted = replay_bomb_events.iter().rev().find(|e| e.kind == "plant");
+        replay_bomb_events.push(ReplayBombAction {
+            t: round2(duration_seconds),
+            kind: "explode".to_string(),
+            player_idx: planted.and_then(|p| p.player_idx),
+            x: planted.and_then(|p| p.x),
+            y: planted.and_then(|p| p.y),
+            z: planted.and_then(|p| p.z),
+            site: planted.and_then(|p| p.site.clone()),
+        });
+    }
+
+    // Build spatial kill markers using Kill.attacker_x/y & victim_x/y or frame interpolation.
+    let mut replay_kills: Vec<ReplayKill> = Vec::with_capacity(round_kills.len());
+    for k in round_kills {
+        let Some(victim_id) = valid_steam_id(k.victim_steamid) else {
+            continue;
+        };
+        let Some(&victim_idx) = steam_to_idx.get(&victim_id) else {
+            continue;
+        };
+        let victim_pos = match (opt_coord(k.victim_x), opt_coord(k.victim_y)) {
+            (Some(vx), Some(vy)) => Some((vx, vy)),
+            _ => interpolate_player_pos(&frame_ticks, &frames, victim_idx, k.tick)
+                .map(|(x, y, _)| (x, y)),
+        };
+        let Some((vx, vy)) = victim_pos else {
+            continue;
+        };
+
+        let attacker_idx =
+            valid_steam_id(k.attacker_steamid).and_then(|aid| steam_to_idx.get(&aid).copied());
+        let attacker_pos = match (opt_coord(k.attacker_x), opt_coord(k.attacker_y)) {
+            (Some(ax), Some(ay)) => Some((ax, ay)),
+            _ => attacker_idx
+                .and_then(|aidx| interpolate_player_pos(&frame_ticks, &frames, aidx, k.tick))
+                .map(|(x, y, _)| (x, y)),
+        };
+        let (ax, ay) = match attacker_pos {
+            Some((ax, ay)) => (Some(ax), Some(ay)),
+            None => (None, None),
+        };
+
+        replay_kills.push(ReplayKill {
+            t: round2(ticks_to_round_seconds(k.tick, comp.freeze_end_tick, tickrate)),
+            attacker_idx,
+            victim_idx,
+            ax,
+            ay,
+            vx,
+            vy,
+            weapon: normalize_weapon_name(&k.weapon),
+            headshot: k.headshot,
+        });
+    }
+
+    let replay_duration = round2(duration_seconds)
+        .max(frames.last().map_or(0.0, |f| f.t))
+        .max(replay_bomb_events.last().map_or(0.0, |b| b.t))
+        .max(replay_kills.last().map_or(0.0, |k| k.t));
+
+    // Build utility windows clamped cleanly to [0.0, replay_duration].
+    round_utilities.sort_by_key(|u| u.start_tick);
+    let mut replay_utilities: Vec<ReplayUtility> = Vec::with_capacity(round_utilities.len());
+    for u in round_utilities.iter() {
+        let raw_start = ticks_to_round_seconds(u.start_tick, comp.freeze_end_tick, tickrate);
+        let raw_end =
+            ticks_to_round_seconds(u.end_tick.max(u.start_tick), comp.freeze_end_tick, tickrate);
+        let start_t = round2(raw_start.clamp(0.0, replay_duration));
+        let end_t = round2(raw_end.clamp(start_t, replay_duration));
+        replay_utilities.push(ReplayUtility {
+            kind: u.kind.to_string(),
+            start_t,
+            end_t,
+            x: u.x,
+            y: u.y,
+            z: u.z,
+        });
+    }
+
+    Some(RoundReplay {
+        duration_seconds: replay_duration,
+        players,
+        frames,
+        bomb_events: replay_bomb_events,
+        utilities: replay_utilities,
+        kills: replay_kills,
+    })
+}
+
 /// Normalize all raw `awpy` datasets and entity telemetry into a complete [`ParsedMatch`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_parsed_match(
@@ -245,6 +706,7 @@ pub(crate) fn build_parsed_match(
     raw_blinds: &[Blind],
     raw_bombs: &[BombEvent],
     raw_shots: &[Shot],
+    raw_utilities: &[RawUtilityEvent],
     telemetry: &TickTelemetry,
 ) -> Result<ParsedMatch, ParseError> {
     if comp_rounds.is_empty() {
@@ -407,6 +869,27 @@ pub(crate) fn build_parsed_match(
     for &sp in &telemetry.spotted_events {
         if let Some(idx) = find_round_index(comp_rounds, sp.tick) {
             spotted_by_round[idx].push(sp);
+        }
+    }
+
+    let mut replay_samples_by_round: Vec<Vec<RawReplaySample>> =
+        (0..n_rounds).map(|_| Vec::new()).collect();
+    for &sample in &telemetry.replay_samples {
+        if sample.steam_id > 0 {
+            if let Some(idx) = find_round_index(comp_rounds, sample.tick) {
+                round_observations[idx]
+                    .entry(sample.steam_id)
+                    .or_insert(sample.side);
+                replay_samples_by_round[idx].push(sample);
+            }
+        }
+    }
+
+    let mut utilities_by_round: Vec<Vec<&RawUtilityEvent>> =
+        (0..n_rounds).map(|_| Vec::new()).collect();
+    for u in raw_utilities {
+        if let Some(idx) = find_round_index(comp_rounds, u.start_tick) {
+            utilities_by_round[idx].push(u);
         }
     }
 
@@ -649,6 +1132,24 @@ pub(crate) fn build_parsed_match(
             });
         }
 
+        let replay = build_round_replay(
+            idx,
+            comp_rounds,
+            duration_seconds,
+            meta.tickrate,
+            ct_team,
+            t_team,
+            &player_teams,
+            &player_names,
+            &round_observations[idx],
+            &mut replay_samples_by_round[idx],
+            &kills_by_round[idx],
+            &bombs_by_round[idx],
+            raw_bombs,
+            &mut utilities_by_round[idx],
+            &mut id_cache,
+        );
+
         let (ct_equip_value, t_equip_value) = round_equip[idx];
         parsed_rounds.push(ParsedRound {
             round_number: comp.round_number,
@@ -668,6 +1169,7 @@ pub(crate) fn build_parsed_match(
             spotted_events,
             flashes,
             bomb_events,
+            replay,
         });
     }
 

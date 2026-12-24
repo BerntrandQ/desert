@@ -304,6 +304,106 @@
 
       <div id="round-summary-bar" class="round-summary-bar"></div>
 
+      <!-- 2D Tactical Round Replay Viewer -->
+      <section id="round-replay-section" class="replay-section" aria-label="2D Round Replay Viewer">
+        <div class="replay-header">
+          <div class="replay-header-left">
+            <span class="section-label">2D Round Replay</span>
+            <span id="replay-map-badge" class="replay-map-pill mono"></span>
+            <span id="replay-phase-badge" class="replay-phase-pill mono hidden"></span>
+          </div>
+
+          <div id="replay-overlay-toggles" class="replay-toggles" role="group" aria-label="Radar overlay toggles">
+            <button class="replay-toggle active" type="button" data-layer="names" aria-pressed="true">Names</button>
+            <button class="replay-toggle active" type="button" data-layer="cones" aria-pressed="true">Cones</button>
+            <button class="replay-toggle active" type="button" data-layer="utility" aria-pressed="true">Utility</button>
+            <button class="replay-toggle active" type="button" data-layer="trails" aria-pressed="true">Trails</button>
+          </div>
+        </div>
+
+        <div id="replay-empty-state" class="replay-empty hidden">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <polygon points="10 8 16 12 10 16 10 8"></polygon>
+          </svg>
+          <div>
+            <p class="replay-empty-title">No 2D replay telemetry for this round</p>
+            <p class="replay-empty-sub">Re-analyze this demo to generate 2D replay telemetry</p>
+          </div>
+        </div>
+
+        <div id="replay-body" class="replay-body">
+          <div class="replay-stage-col">
+            <div id="replay-canvas-wrap" class="replay-canvas-wrap">
+              <canvas id="replay-canvas" class="replay-canvas" aria-label="2D tactical round radar replay"></canvas>
+              <div id="replay-spotlight-bar" class="replay-spotlight-bar hidden">
+                <span id="replay-spotlight-label"></span>
+                <button id="replay-spotlight-clear" class="replay-spotlight-clear" type="button" aria-label="Clear player spotlight" title="Clear spotlight">×</button>
+              </div>
+            </div>
+
+            <div class="replay-controls">
+              <div class="replay-transport">
+                <button id="replay-play-btn" class="btn btn-primary replay-play-btn" type="button" aria-label="Play replay" title="Play (Space)">
+                  <svg id="replay-icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <polygon points="7 5 19 12 7 19 7 5"></polygon>
+                  </svg>
+                  <svg id="replay-icon-pause" class="hidden" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="5" width="4" height="14" rx="1"></rect>
+                    <rect x="14" y="5" width="4" height="14" rx="1"></rect>
+                  </svg>
+                </button>
+                <button id="replay-restart-btn" class="btn btn-icon replay-ctrl-btn" type="button" aria-label="Restart round replay" title="Restart round">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="1 4 1 10 7 10"></polyline>
+                    <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+                  </svg>
+                </button>
+                <span id="replay-clock" class="replay-clock mono">0:00 / 0:00</span>
+              </div>
+
+              <div class="replay-scrubber-wrap">
+                <div id="replay-event-ticks" class="replay-event-ticks" aria-label="Round timeline events"></div>
+                <input id="replay-scrubber" class="replay-scrubber" type="range" min="0" max="100" step="0.05" value="0" aria-label="Replay timeline scrubber">
+              </div>
+
+              <div id="replay-speed-group" class="segmented replay-speed-group" role="group" aria-label="Playback speed">
+                <button class="seg-btn replay-speed-btn" type="button" data-speed="0.5">0.5×</button>
+                <button class="seg-btn replay-speed-btn active" type="button" data-speed="1">1×</button>
+                <button class="seg-btn replay-speed-btn" type="button" data-speed="2">2×</button>
+                <button class="seg-btn replay-speed-btn" type="button" data-speed="4">4×</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="replay-roster-hud" aria-label="Live CT and T team rosters">
+            <div class="replay-team-block">
+              <div class="replay-team-head">
+                <span class="replay-team-label">
+                  <span class="side-tag ct">CT</span>
+                  <span id="replay-ct-team-name" class="replay-team-name">Counter-Terrorists</span>
+                </span>
+                <span id="replay-ct-alive" class="replay-alive-count mono">5/5</span>
+              </div>
+              <ul id="replay-roster-ct" class="replay-roster-list"></ul>
+            </div>
+
+            <div class="replay-team-block">
+              <div class="replay-team-head">
+                <span class="replay-team-label">
+                  <span class="side-tag t">T</span>
+                  <span id="replay-t-team-name" class="replay-team-name">Terrorists</span>
+                </span>
+                <span id="replay-t-alive" class="replay-alive-count mono">5/5</span>
+              </div>
+              <ul id="replay-roster-t" class="replay-roster-list"></ul>
+            </div>
+
+            <div class="replay-hud-hint">Click any player to spotlight · Click any ledger row or chart node to jump · <code>Space</code> play/pause</div>
+          </aside>
+        </div>
+      </section>
+
       <div class="inspector-grid">
         <div class="chart-pane">
           <div class="pane-subhead">
@@ -449,6 +549,7 @@
   <!-- Shared Interactive Floating Tooltip -->
   <div id="floating-tooltip" class="floating-tooltip" role="tooltip" aria-hidden="true"></div>
 
+  <script src="/replay.js" defer></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>

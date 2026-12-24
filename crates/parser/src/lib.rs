@@ -7,11 +7,13 @@ mod telemetry;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use awpy::{EventDatasetSelection, Kill, Parser};
+use awpy::{EventDatasetSelection, GameEvent, Kill, Parser};
 use cs2_core::ParsedMatch;
 use thiserror::Error;
 
-use crate::normalize::{MatchMetadata, build_parsed_match, is_firearm_weapon, normalize_weapon_name};
+use crate::normalize::{
+    MatchMetadata, RawUtilityEvent, build_parsed_match, is_firearm_weapon, normalize_weapon_name,
+};
 use crate::rounds::{CompetitiveRound, filter_competitive_rounds, find_round_index};
 use crate::telemetry::extract_tick_telemetry;
 
@@ -141,6 +143,141 @@ fn patch_unresolved_kill_attackers(
     Some(patched)
 }
 
+/// Look up a named key in a legacy Source 1 `GameEvent`'s key-value list.
+#[inline]
+fn event_key<'a>(keys: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    keys.iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Parse integer world `(x, y, z)` coordinates from a legacy utility `GameEvent`.
+#[inline]
+fn event_world_xyz(keys: &[(String, String)]) -> Option<(i32, i32, i32)> {
+    let parse_axis = |axis: &str| {
+        event_key(keys, axis)?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.round() as i32)
+    };
+    Some((parse_axis("x")?, parse_axis("y")?, parse_axis("z")?))
+}
+
+/// Extract tactical utility detonation & active windows (smokes, molotovs/incendiaries,
+/// HEs, and flashes) from `awpy`'s cached legacy `GameEvent` stream.
+fn extract_utility_events(events: &[GameEvent], tickrate: f64) -> Vec<RawUtilityEvent> {
+    let safe_tickrate = if tickrate.is_finite() && tickrate > 0.0 {
+        tickrate
+    } else {
+        64.0
+    };
+    let smoke_default_ticks = (18.0 * safe_tickrate).round() as i32;
+    let smoke_max_ticks = (25.0 * safe_tickrate).round() as i32;
+    let molotov_default_ticks = (7.0 * safe_tickrate).round() as i32;
+    let molotov_max_ticks = (12.0 * safe_tickrate).round() as i32;
+    let he_ticks = (1.2 * safe_tickrate).round().max(1.0) as i32;
+    let flash_ticks = (1.0 * safe_tickrate).round().max(1.0) as i32;
+
+    let mut out: Vec<RawUtilityEvent> = Vec::new();
+    let mut active_smokes: HashMap<i32, usize> = HashMap::new();
+    let mut active_fires: HashMap<i32, usize> = HashMap::new();
+
+    for ev in events {
+        match ev.name.as_str() {
+            "smokegrenade_detonate" => {
+                if let Some((x, y, z)) = event_world_xyz(&ev.keys) {
+                    let idx = out.len();
+                    out.push(RawUtilityEvent {
+                        kind: "smoke",
+                        start_tick: ev.tick,
+                        end_tick: ev.tick.saturating_add(smoke_default_ticks),
+                        x,
+                        y,
+                        z,
+                    });
+                    if let Some(eid) = event_key(&ev.keys, "entityid")
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .filter(|&id| id != 0)
+                    {
+                        active_smokes.insert(eid, idx);
+                    }
+                }
+            }
+            "smokegrenade_expired" => {
+                if let Some(eid) =
+                    event_key(&ev.keys, "entityid").and_then(|s| s.parse::<i32>().ok())
+                {
+                    if let Some(idx) = active_smokes.remove(&eid) {
+                        let start = out[idx].start_tick;
+                        if ev.tick >= start && ev.tick <= start.saturating_add(smoke_max_ticks) {
+                            out[idx].end_tick = ev.tick;
+                        }
+                    }
+                }
+            }
+            "inferno_startburn" => {
+                if let Some((x, y, z)) = event_world_xyz(&ev.keys) {
+                    let idx = out.len();
+                    out.push(RawUtilityEvent {
+                        kind: "molotov",
+                        start_tick: ev.tick,
+                        end_tick: ev.tick.saturating_add(molotov_default_ticks),
+                        x,
+                        y,
+                        z,
+                    });
+                    if let Some(eid) = event_key(&ev.keys, "entityid")
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .filter(|&id| id != 0)
+                    {
+                        active_fires.insert(eid, idx);
+                    }
+                }
+            }
+            "inferno_expire" | "inferno_extinguish" => {
+                if let Some(eid) =
+                    event_key(&ev.keys, "entityid").and_then(|s| s.parse::<i32>().ok())
+                {
+                    if let Some(idx) = active_fires.remove(&eid) {
+                        let start = out[idx].start_tick;
+                        if ev.tick >= start && ev.tick <= start.saturating_add(molotov_max_ticks) {
+                            out[idx].end_tick = ev.tick;
+                        }
+                    }
+                }
+            }
+            "hegrenade_detonate" => {
+                if let Some((x, y, z)) = event_world_xyz(&ev.keys) {
+                    out.push(RawUtilityEvent {
+                        kind: "he",
+                        start_tick: ev.tick,
+                        end_tick: ev.tick.saturating_add(he_ticks),
+                        x,
+                        y,
+                        z,
+                    });
+                }
+            }
+            "flashbang_detonate" => {
+                if let Some((x, y, z)) = event_world_xyz(&ev.keys) {
+                    out.push(RawUtilityEvent {
+                        kind: "flash",
+                        start_tick: ev.tick,
+                        end_tick: ev.tick.saturating_add(flash_ticks),
+                        x,
+                        y,
+                        z,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
 /// Parse raw bytes of a Counter-Strike 2 `.dem` file into a normalized [`ParsedMatch`].
 pub fn parse_demo_bytes(bytes: &[u8], filename: &str) -> Result<ParsedMatch, ParseError> {
     let started = Instant::now();
@@ -192,6 +329,12 @@ pub fn parse_demo_bytes(bytes: &[u8], filename: &str) -> Result<ParsedMatch, Par
 
     let events = stats_inputs.event_datasets();
 
+    // Extract utility detonation/active windows from the cached legacy event stream.
+    let utilities = parser
+        .events_shared()
+        .map(|evs| extract_utility_events(&evs, tickrate))
+        .unwrap_or_default();
+
     // Only query velocity on ticks where a live competitive firearm shot occurred.
     let mut shot_ticks: HashSet<i32> = HashSet::with_capacity(events.shots.len().min(4096));
     for s in &events.shots {
@@ -204,8 +347,8 @@ pub fn parse_demo_bytes(bytes: &[u8], filename: &str) -> Result<ParsedMatch, Par
 
     // Pass 2 (parallel property-filtered pass over CCSPlayerPawn + CCSPlayerController only):
     // extracts freeze-end buy values, per-shot horizontal velocity (counter-strafing),
-    // and spotted rising-edge transitions (Time to Damage) simultaneously.
-    let telemetry = extract_tick_telemetry(&parser, &comp_rounds, &shot_ticks);
+    // spotted rising-edge transitions (Time to Damage), and ~4 Hz 2D replay snapshots.
+    let telemetry = extract_tick_telemetry(&parser, &comp_rounds, &shot_ticks, tickrate);
 
     // Rare fallback: recover attacker SteamID via `userinfo` only if a non-world kill lost its pawn.
     let patched_kills = patch_unresolved_kill_attackers(&parser, &events.kills, &comp_rounds);
@@ -229,6 +372,7 @@ pub fn parse_demo_bytes(bytes: &[u8], filename: &str) -> Result<ParsedMatch, Par
         &events.blinds,
         &events.bomb,
         &events.shots,
+        &utilities,
         &telemetry,
     )
 }
@@ -239,10 +383,14 @@ mod tests {
     use crate::normalize::{normalize_round_damages, parse_hitgroup};
     use crate::rounds::{parse_round_end_reason, parse_side, resolve_stable_teams};
     use crate::telemetry::{
-        FreezeSnapshot, RawSpottedEvent, ShotKinematics, TickTelemetry, rising_spotted_slots,
+        FreezeSnapshot, RawReplaySample, RawSpottedEvent, ShotKinematics, TickTelemetry,
+        is_replay_sample_tick, rising_spotted_slots,
     };
     use awpy::{Blind, BombEvent, Damage, Kill, Player, Round, Shot};
-    use cs2_core::{BombEventType, Hitgroup, RoundEndReason, Side, TeamId};
+    use cs2_core::{
+        BombEventType, Hitgroup, REPLAY_FLAG_ALIVE, REPLAY_FLAG_DEFUSING, REPLAY_FLAG_FLASHED,
+        REPLAY_FLAG_HAS_BOMB, REPLAY_FLAG_SCOPED, RoundEndReason, Side, TeamId,
+    };
 
     #[test]
     fn rejects_empty_bytes() {
@@ -628,6 +776,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             &TickTelemetry::default(),
         )
         .expect("normalize cleanly");
@@ -818,6 +967,7 @@ mod tests {
                 spotter_steam_id: 1001,
                 spotted_steam_id: 2001,
             }],
+            replay_samples: vec![],
         };
 
         let meta = MatchMetadata {
@@ -838,6 +988,7 @@ mod tests {
             &raw_blinds,
             &raw_bombs,
             &raw_shots,
+            &[],
             &telemetry,
         )
         .expect("should normalize cleanly");
@@ -871,6 +1022,7 @@ mod tests {
         assert_eq!(r1.bomb_events.len(), 2);
         assert_eq!(r1.bomb_events[0].event_type, BombEventType::Planted);
         assert_eq!(r1.bomb_events[1].event_type, BombEventType::Defused);
+        assert!(r1.replay.is_none());
 
         let r2 = &parsed.rounds[1];
         assert_eq!(r2.round_number, 2);
@@ -928,9 +1080,474 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             &TickTelemetry::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ParseError::NoCompetitiveRounds));
+    }
+
+    #[test]
+    fn extracts_utility_events_with_explicit_and_default_windows() {
+        let make_ev = |tick: i32, name: &str, keys: &[(&str, &str)]| GameEvent {
+            tick,
+            name: name.to_string(),
+            msg_type: 0,
+            keys: keys
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            payload: vec![],
+        };
+
+        let events = vec![
+            make_ev(
+                1000,
+                "smokegrenade_detonate",
+                &[
+                    ("entityid", "42"),
+                    ("x", "-950.4"),
+                    ("y", "-1580.6"),
+                    ("z", "-168.0"),
+                ],
+            ),
+            make_ev(2000, "smokegrenade_expired", &[("entityid", "42")]),
+            // Unexpired smoke falls back to 18s window (18 * 64 = 1152 ticks).
+            make_ev(
+                1100,
+                "smokegrenade_detonate",
+                &[("entityid", "43"), ("x", "100"), ("y", "200"), ("z", "0")],
+            ),
+            make_ev(
+                1200,
+                "inferno_startburn",
+                &[("entityid", "77"), ("x", "-480"), ("y", "-1980"), ("z", "-168")],
+            ),
+            make_ev(1520, "inferno_expire", &[("entityid", "77")]),
+            // Unexpired molotov falls back to 7s window (7 * 64 = 448 ticks).
+            make_ev(
+                1300,
+                "inferno_startburn",
+                &[("entityid", "78"), ("x", "-500"), ("y", "-1900"), ("z", "-160")],
+            ),
+            make_ev(
+                1400,
+                "hegrenade_detonate",
+                &[("x", "-680.2"), ("y", "-1020.8"), ("z", "-140.1")],
+            ),
+            make_ev(
+                1500,
+                "flashbang_detonate",
+                &[("x", "420.0"), ("y", "-450.0"), ("z", "-120.0")],
+            ),
+        ];
+
+        let utils = extract_utility_events(&events, 64.0);
+        assert_eq!(utils.len(), 6);
+
+        assert_eq!(
+            utils[0],
+            RawUtilityEvent {
+                kind: "smoke",
+                start_tick: 1000,
+                end_tick: 2000,
+                x: -950,
+                y: -1581,
+                z: -168,
+            }
+        );
+        assert_eq!(utils[1].kind, "smoke");
+        assert_eq!(utils[1].start_tick, 1100);
+        assert_eq!(utils[1].end_tick, 1100 + 1152);
+
+        assert_eq!(utils[2].kind, "molotov");
+        assert_eq!(utils[2].start_tick, 1200);
+        assert_eq!(utils[2].end_tick, 1520);
+
+        assert_eq!(utils[3].kind, "molotov");
+        assert_eq!(utils[3].start_tick, 1300);
+        assert_eq!(utils[3].end_tick, 1300 + 448);
+
+        assert_eq!(utils[4].kind, "he");
+        assert_eq!(utils[4].end_tick, 1400 + (1.2_f64 * 64.0).round() as i32);
+        assert_eq!((utils[4].x, utils[4].y, utils[4].z), (-680, -1021, -140));
+
+        assert_eq!(utils[5].kind, "flash");
+        assert_eq!(utils[5].end_tick, 1500 + 64);
+    }
+
+    #[test]
+    fn samples_replay_ticks_at_4hz_including_endpoints_and_post_round_cap() {
+        let round = CompetitiveRound {
+            round_number: 1,
+            live_start_tick: 1000,
+            freeze_end_tick: 1000,
+            end_tick: 1050,
+            window_end_tick: 2000,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+        };
+        let step = 16; // 64 / 4
+        let post_round = 192; // 3 * 64 -> stop_tick = 1242
+
+        assert!(is_replay_sample_tick(&round, 1000, step, post_round)); // freeze_end_tick
+        assert!(!is_replay_sample_tick(&round, 1008, step, post_round));
+        assert!(is_replay_sample_tick(&round, 1016, step, post_round)); // +0.25s
+        assert!(is_replay_sample_tick(&round, 1050, step, post_round)); // exact end_tick (not multiple of 16)
+        assert!(is_replay_sample_tick(&round, 1240, step, post_round)); // 1000 + 15*16 = 1240 < 1242
+        assert!(!is_replay_sample_tick(&round, 1256, step, post_round)); // past stop_tick 1242
+    }
+
+    #[test]
+    fn assembles_round_replay_with_frames_bomb_carrier_utilities_and_kill_coords() {
+        let raw_rounds = vec![Round {
+            round_num: 1,
+            start_tick: Some(900),
+            freeze_end_tick: Some(1000),
+            end_tick: 1640, // 10.0s at 64 tick
+            official_end_tick: Some(1800),
+            winner: 2,
+            winner_side: "terrorist".into(),
+            reason: 1,
+            reason_name: "target_bombed".into(),
+            is_knife_round: false,
+        }];
+        let comp_rounds = filter_competitive_rounds(&raw_rounds);
+
+        let raw_players = vec![
+            Player {
+                steamid: Some(1002),
+                name: Some("Zeta".into()),
+                side: Some("counter-terrorist".into()),
+                team_clan_name: None,
+            },
+            Player {
+                steamid: Some(1001),
+                name: Some("Alpha".into()),
+                side: Some("counter-terrorist".into()),
+                team_clan_name: None,
+            },
+            Player {
+                steamid: Some(2002),
+                name: Some("Bravo".into()),
+                side: Some("terrorist".into()),
+                team_clan_name: None,
+            },
+            Player {
+                steamid: Some(2001),
+                name: Some("Charlie".into()),
+                side: Some("terrorist".into()),
+                team_clan_name: None,
+            },
+        ];
+
+        // Bomb lifecycle:
+        // - Freeze-time pickup by Bravo (2002) at tick 950 -> carries bomb at freeze_end_tick 1000
+        // - Bravo drops at tick 1100 (no x/y -> falls back to nearest frame position!)
+        // - Charlie (2001) picks up at tick 1128
+        // - Charlie plants at tick 1320 (explicit x/y/z) -> no longer carries bomb after plant
+        // - Round ends by BombExploded -> synthetic "explode" inherits plant coordinates
+        let raw_bombs = vec![
+            BombEvent {
+                tick: 950,
+                event: "pickup".into(),
+                steamid: Some(2002),
+                ..Default::default()
+            },
+            BombEvent {
+                tick: 1100,
+                event: "drop".into(),
+                steamid: Some(2002),
+                ..Default::default()
+            },
+            BombEvent {
+                tick: 1128,
+                event: "pickup".into(),
+                steamid: Some(2001),
+                x: Some(-420.0),
+                y: Some(-1340.0),
+                z: Some(-168.0),
+                ..Default::default()
+            },
+            BombEvent {
+                tick: 1320,
+                event: "finish_plant".into(),
+                steamid: Some(2001),
+                bombsite: Some("A".into()),
+                x: Some(-480.0),
+                y: Some(-1980.0),
+                z: Some(-168.0),
+                ..Default::default()
+            },
+        ];
+
+        // Kill 1: explicit attacker_x/y & victim_x/y.
+        // Kill 2: missing coordinates -> linearly interpolated between tick 1000 and tick 1128!
+        let raw_kills = vec![
+            Kill {
+                tick: 1064, // midpoint between 1000 and 1128!
+                attacker_steamid: Some(2001),
+                attacker_side: Some("terrorist".into()),
+                victim_steamid: Some(1002),
+                victim_side: Some("counter-terrorist".into()),
+                weapon: "weapon_ak47".into(),
+                headshot: true,
+                ..Default::default()
+            },
+            Kill {
+                tick: 1200,
+                attacker_steamid: Some(1001),
+                attacker_side: Some("counter-terrorist".into()),
+                attacker_x: Some(-1600.4),
+                attacker_y: Some(-1800.6),
+                victim_steamid: Some(2002),
+                victim_side: Some("terrorist".into()),
+                victim_x: Some(-500.2),
+                victim_y: Some(-1400.8),
+                weapon: "awp".into(),
+                headshot: false,
+                ..Default::default()
+            },
+        ];
+
+        let raw_utilities = vec![RawUtilityEvent {
+            kind: "smoke",
+            start_tick: 1128, // t = 2.0s
+            end_tick: 2280,   // t = 20.0s -> must clamp to replay duration 10.0s!
+            x: -950,
+            y: -1580,
+            z: -168,
+        }];
+
+        let telemetry = TickTelemetry {
+            replay_samples: vec![
+                // Tick 1000 (t = 0.0s): Bravo (2002) has bomb from freeze-time pickup.
+                RawReplaySample {
+                    tick: 1000,
+                    steam_id: 1001,
+                    side: Side::Ct,
+                    x: -1680,
+                    y: -1820,
+                    z: -168,
+                    yaw_deg: 45,
+                    hp: 100,
+                    flags: REPLAY_FLAG_ALIVE | REPLAY_FLAG_SCOPED,
+                },
+                RawReplaySample {
+                    tick: 1000,
+                    steam_id: 1002,
+                    side: Side::Ct,
+                    x: -1000,
+                    y: -1000,
+                    z: -168,
+                    yaw_deg: 90,
+                    hp: 100,
+                    flags: REPLAY_FLAG_ALIVE,
+                },
+                RawReplaySample {
+                    tick: 1000,
+                    steam_id: 2002,
+                    side: Side::T,
+                    x: 1200,
+                    y: -200,
+                    z: -168,
+                    yaw_deg: -90,
+                    hp: 100,
+                    flags: REPLAY_FLAG_ALIVE,
+                },
+                RawReplaySample {
+                    tick: 1000,
+                    steam_id: 2001,
+                    side: Side::T,
+                    x: 1000,
+                    y: -100,
+                    z: -168,
+                    yaw_deg: -120,
+                    hp: 100,
+                    flags: REPLAY_FLAG_ALIVE | REPLAY_FLAG_FLASHED,
+                },
+                // Tick 1128 (t = 2.0s): Bravo dropped bomb at 1100, Charlie picked up at 1128.
+                RawReplaySample {
+                    tick: 1128,
+                    steam_id: 1001,
+                    side: Side::Ct,
+                    x: -1600,
+                    y: -1800,
+                    z: -168,
+                    yaw_deg: 30,
+                    hp: 100,
+                    flags: REPLAY_FLAG_ALIVE | REPLAY_FLAG_DEFUSING,
+                },
+                RawReplaySample {
+                    tick: 1128,
+                    steam_id: 1002,
+                    side: Side::Ct,
+                    x: -800,
+                    y: -1200,
+                    z: -168,
+                    yaw_deg: 90,
+                    hp: 0,
+                    flags: 0,
+                },
+                RawReplaySample {
+                    tick: 1128,
+                    steam_id: 2002,
+                    side: Side::T,
+                    x: -400,
+                    y: -1300,
+                    z: -168,
+                    yaw_deg: -45,
+                    hp: 100,
+                    flags: REPLAY_FLAG_ALIVE,
+                },
+                RawReplaySample {
+                    tick: 1128,
+                    steam_id: 2001,
+                    side: Side::T,
+                    x: 600,
+                    y: -500,
+                    z: -168,
+                    yaw_deg: -135,
+                    hp: 100,
+                    flags: REPLAY_FLAG_ALIVE,
+                },
+                // Tick 1384 (t = 6.0s): After Charlie planted at 1320 -> nobody has bomb.
+                RawReplaySample {
+                    tick: 1384,
+                    steam_id: 2001,
+                    side: Side::T,
+                    x: -480,
+                    y: -1980,
+                    z: -168,
+                    yaw_deg: 0,
+                    hp: 85,
+                    flags: REPLAY_FLAG_ALIVE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let meta = MatchMetadata {
+            filename: "replay_test.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            playback_time_seconds: Some(10.0),
+            file_size_bytes: 2048,
+            parse_time_ms: 5,
+        };
+
+        let parsed = build_parsed_match(
+            meta,
+            &comp_rounds,
+            &raw_players,
+            &raw_kills,
+            &[],
+            &[],
+            &raw_bombs,
+            &[],
+            &raw_utilities,
+            &telemetry,
+        )
+        .expect("normalize with replay");
+
+        let replay = parsed.rounds[0]
+            .replay
+            .as_ref()
+            .expect("round 1 replay must be present");
+
+        // Players sorted CT then T, alphabetical by name:
+        // 0: Alpha (CT, 1001), 1: Zeta (CT, 1002), 2: Bravo (T, 2002), 3: Charlie (T, 2001).
+        assert_eq!(replay.players.len(), 4);
+        assert_eq!(
+            replay
+                .players
+                .iter()
+                .map(|p| (p.name.as_str(), p.side))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Alpha", Side::Ct),
+                ("Zeta", Side::Ct),
+                ("Bravo", Side::T),
+                ("Charlie", Side::T),
+            ]
+        );
+
+        assert_eq!(replay.duration_seconds, 10.0);
+        assert_eq!(replay.frames.len(), 3);
+
+        // Frame 0 (tick 1000, t = 0.0): Bravo (idx 2) carries bomb; Alpha scoped; Charlie flashed.
+        let f0 = &replay.frames[0];
+        assert_eq!(f0.t, 0.0);
+        assert_eq!(f0.p.len(), 4);
+        assert_eq!(
+            f0.p[0],
+            [0, -1680, -1820, -168, 45, 100, REPLAY_FLAG_ALIVE | REPLAY_FLAG_SCOPED]
+        );
+        assert_eq!(
+            f0.p[2],
+            [2, 1200, -200, -168, -90, 100, REPLAY_FLAG_ALIVE | REPLAY_FLAG_HAS_BOMB]
+        );
+        assert_eq!(
+            f0.p[3],
+            [3, 1000, -100, -168, -120, 100, REPLAY_FLAG_ALIVE | REPLAY_FLAG_FLASHED]
+        );
+
+        // Frame 1 (tick 1128, t = 2.0): Bravo lost bomb, Charlie (idx 3) picked it up, Alpha defusing.
+        let f1 = &replay.frames[1];
+        assert_eq!(f1.t, 2.0);
+        assert_eq!(f1.p[0][6], REPLAY_FLAG_ALIVE | REPLAY_FLAG_DEFUSING);
+        assert_eq!(f1.p[2][6] & REPLAY_FLAG_HAS_BOMB, 0);
+        assert_ne!(f1.p[3][6] & REPLAY_FLAG_HAS_BOMB, 0);
+
+        // Frame 2 (tick 1384, t = 6.0): Bomb planted at 1320 -> Charlie no longer carries bomb.
+        let f2 = &replay.frames[2];
+        assert_eq!(f2.t, 6.0);
+        assert_eq!(f2.p, vec![[3, -480, -1980, -168, 0, 85, REPLAY_FLAG_ALIVE]]);
+
+        // Bomb events: drop (interpolated pos), pickup, plant, synthetic explode inheriting plant pos.
+        assert_eq!(replay.bomb_events.len(), 4);
+        assert_eq!(replay.bomb_events[0].kind, "drop");
+        assert_eq!(replay.bomb_events[0].player_idx, Some(2));
+        assert!(replay.bomb_events[0].x.is_some() && replay.bomb_events[0].y.is_some());
+        assert_eq!(replay.bomb_events[1].kind, "pickup");
+        assert_eq!(replay.bomb_events[1].player_idx, Some(3));
+        assert_eq!(replay.bomb_events[2].kind, "plant");
+        assert_eq!(replay.bomb_events[2].site.as_deref(), Some("A"));
+        assert_eq!(replay.bomb_events[2].x, Some(-480));
+        assert_eq!(replay.bomb_events[3].kind, "explode");
+        assert_eq!(replay.bomb_events[3].t, 10.0);
+        assert_eq!(replay.bomb_events[3].x, Some(-480));
+        assert_eq!(replay.bomb_events[3].y, Some(-1980));
+        assert_eq!(replay.bomb_events[3].site.as_deref(), Some("A"));
+
+        // Utilities clamped to round duration [0.0, 10.0].
+        assert_eq!(replay.utilities.len(), 1);
+        assert_eq!(replay.utilities[0].kind, "smoke");
+        assert_eq!(replay.utilities[0].start_t, 2.0);
+        assert_eq!(replay.utilities[0].end_t, 10.0);
+        assert_eq!((replay.utilities[0].x, replay.utilities[0].y), (-950, -1580));
+
+        // Kills:
+        // Kill 0 (tick 1064, midpoint of 1000..1128): interpolated from frames!
+        //   Charlie (idx 3): (1000,-100) -> (600,-500) => midpoint (800, -300)
+        //   Zeta (idx 1): (-1000,-1000) -> (-800,-1200) => midpoint (-900, -1100)
+        assert_eq!(replay.kills.len(), 2);
+        let k0 = &replay.kills[0];
+        assert_eq!(k0.t, 1.0);
+        assert_eq!(k0.attacker_idx, Some(3));
+        assert_eq!(k0.victim_idx, 1);
+        assert_eq!((k0.ax, k0.ay), (Some(800), Some(-300)));
+        assert_eq!((k0.vx, k0.vy), (-900, -1100));
+        assert_eq!(k0.weapon, "ak47");
+        assert!(k0.headshot);
+
+        // Kill 1 (tick 1200): uses explicit Kill coordinates rounded to i32.
+        let k1 = &replay.kills[1];
+        assert_eq!(k1.attacker_idx, Some(0));
+        assert_eq!(k1.victim_idx, 2);
+        assert_eq!((k1.ax, k1.ay), (Some(-1600), Some(-1801)));
+        assert_eq!((k1.vx, k1.vy), (-500, -1401));
+        assert_eq!(k1.weapon, "awp");
+        assert!(!k1.headshot);
     }
 }

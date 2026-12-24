@@ -1238,6 +1238,7 @@ fn analyze_round(
         mvp_swing_percent,
         win_prob_timeline,
         events: swing_events,
+        replay: round.replay.clone(),
     }
 }
 

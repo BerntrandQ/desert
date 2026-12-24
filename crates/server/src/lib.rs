@@ -301,6 +301,7 @@ pub fn build_router_with_store(config: &ServerConfig, store: MatchStore) -> Rout
             .route("/index.html", get(handlers::embedded_index))
             .route("/styles.css", get(handlers::embedded_styles))
             .route("/app.js", get(handlers::embedded_app_js))
+            .route("/replay.js", get(handlers::embedded_replay_js))
     };
 
     app.layer(SetResponseHeaderLayer::if_not_present(
@@ -882,6 +883,7 @@ mod tests {
         assert_eq!(res_css.status(), StatusCode::OK);
 
         let res_js = disk_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/app.js")
@@ -892,18 +894,43 @@ mod tests {
             .unwrap();
         assert_eq!(res_js.status(), StatusCode::OK);
 
+        let res_replay = disk_app
+            .oneshot(
+                Request::builder()
+                    .uri("/replay.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_replay.status(), StatusCode::OK);
+
         // 2. Embedded fallback (when web_dir is None)
         let embedded_app = build_router(&ServerConfig {
             web_dir: None,
             ..ServerConfig::default()
         });
         let res_embedded = embedded_app
+            .clone()
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res_embedded.status(), StatusCode::OK);
         let html_embedded = String::from_utf8(read_body_bytes(res_embedded).await).unwrap();
         assert!(html_embedded.contains("<title>"));
+
+        let res_embedded_replay = embedded_app
+            .oneshot(
+                Request::builder()
+                    .uri("/replay.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_embedded_replay.status(), StatusCode::OK);
+        let replay_body = String::from_utf8(read_body_bytes(res_embedded_replay).await).unwrap();
+        assert!(replay_body.contains("DesertReplay"));
     }
 
     #[tokio::test]

@@ -48,6 +48,7 @@ static SAMPLE_MATCH_JSON: OnceLock<Bytes> = OnceLock::new();
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../../web/index.html");
 const EMBEDDED_STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const EMBEDDED_APP_JS: &str = include_str!("../../../web/app.js");
+const EMBEDDED_REPLAY_JS: &str = include_str!("../../../web/replay.js");
 
 /// Pre-compute and cache the serialized `/api/sample` JSON payload.
 pub fn warm_sample_cache() {
@@ -634,5 +635,23 @@ pub async fn embedded_app_js() -> impl IntoResponse {
             ),
         ],
         EMBEDDED_APP_JS,
+    )
+}
+
+/// Embedded fallback for `GET /replay.js`.
+pub async fn embedded_replay_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            ),
+        ],
+        EMBEDDED_REPLAY_JS,
     )
 }

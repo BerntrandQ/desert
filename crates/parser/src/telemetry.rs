@@ -1,18 +1,27 @@
 //! Fast parallel property-filtered entity pass for freeze-end economy,
-//! per-shot horizontal velocity (counter-strafing), and spotted rising edges (TTD).
+//! per-shot horizontal velocity (counter-strafing), spotted rising edges (TTD),
+//! and ~4 Hz 2D replay position/status snapshots.
 
 use std::collections::{HashMap, HashSet};
 
 use awpy::{Context, Entity, EntityContainer, EntityId, Parser};
-use cs2_core::Side;
+use cs2_core::{
+    REPLAY_FLAG_ALIVE, REPLAY_FLAG_DEFUSING, REPLAY_FLAG_FLASHED, REPLAY_FLAG_SCOPED, Side,
+};
 
 use crate::rounds::{CompetitiveRound, find_round_index, parse_side};
 
 const PLAYER_PAWN_CLASS: &str = "CCSPlayerPawn";
 const PLAYER_CONTROLLER_CLASS: &str = "CCSPlayerController";
 
+/// Dotted field-path prefix for a pawn's networked world position (matching `awpy-3.7.0`).
+const ORIGIN_PATH: &str = "CBodyComponent.m_skeletonInstance.m_vecOrigin";
+
 /// `m_fFlags` bit set while the player is standing on the ground (`FL_ONGROUND`).
 const FL_ONGROUND: u64 = 1;
+
+/// Minimum `m_flFlashDuration` (seconds) to mark a player as flashed (filters float noise).
+const FLASH_MIN_DURATION: f32 = 0.1;
 
 /// Freeze-end player state snapshot used for team buy values and per-round side tracking.
 #[derive(Debug, Clone)]
@@ -41,12 +50,27 @@ pub(crate) struct RawSpottedEvent {
     pub spotted_steam_id: u64,
 }
 
+/// Sampled player world position and tactical state for 2D round replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawReplaySample {
+    pub tick: i32,
+    pub steam_id: u64,
+    pub side: Side,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub yaw_deg: i32,
+    pub hp: i32,
+    pub flags: i32,
+}
+
 /// Combined entity-derived telemetry extracted in one parallel property-filtered pass.
 #[derive(Debug, Default)]
 pub(crate) struct TickTelemetry {
     pub freeze_snapshots: Vec<FreezeSnapshot>,
     pub shot_kinematics: HashMap<(i32, u64), ShotKinematics>,
     pub spotted_events: Vec<RawSpottedEvent>,
+    pub replay_samples: Vec<RawReplaySample>,
 }
 
 /// Pre-resolved packed field keys for `CCSPlayerPawn` and `CCSPlayerController`.
@@ -61,6 +85,12 @@ struct TelemetryKeys {
     pawn_flags: Option<u64>,
     pawn_health: Option<u64>,
     pawn_spotted_mask: [Option<u64>; 2],
+    pawn_cell: [Option<u64>; 3],
+    pawn_offset: [Option<u64>; 3],
+    pawn_angles: Option<u64>,
+    pawn_defusing: Option<u64>,
+    pawn_scoped: Option<u64>,
+    pawn_flash_duration: Option<u64>,
     ctrl_steamid: Option<u64>,
     ctrl_name: Option<u64>,
     ctrl_team: Option<u64>,
@@ -105,6 +135,8 @@ impl TelemetryKeys {
             }
         }
 
+        let origin_key = |axis: &str| pkey(&format!("{ORIGIN_PATH}.{axis}"));
+
         Self {
             pawn_class_id: ctx.class_info().id_of(PLAYER_PAWN_CLASS).unwrap_or(-1),
             pawn_team: pkey("m_iTeamNum"),
@@ -116,6 +148,20 @@ impl TelemetryKeys {
             pawn_flags: pkey("m_fFlags"),
             pawn_health: pkey("m_iHealth"),
             pawn_spotted_mask: [mask0, mask1],
+            pawn_cell: [
+                origin_key("m_cellX"),
+                origin_key("m_cellY"),
+                origin_key("m_cellZ"),
+            ],
+            pawn_offset: [
+                origin_key("m_vecX"),
+                origin_key("m_vecY"),
+                origin_key("m_vecZ"),
+            ],
+            pawn_angles: pkey("m_angEyeAngles"),
+            pawn_defusing: pkey("m_bIsDefusing"),
+            pawn_scoped: pkey("m_bIsScoped"),
+            pawn_flash_duration: pkey("m_flFlashDuration"),
             ctrl_steamid: ckey("m_steamID"),
             ctrl_name: ckey("m_iszPlayerName"),
             ctrl_team: ckey("m_iTeamNum"),
@@ -141,6 +187,20 @@ impl TelemetryKeys {
         let low = u64::from(pawn.get_u32(self.pawn_spotted_mask[0]));
         let high = u64::from(pawn.get_u32(self.pawn_spotted_mask[1]));
         low | (high << 32)
+    }
+
+    /// Decode networked cell + in-cell offset into integer Hammer world `(x, y, z)`.
+    #[inline]
+    fn read_world_pos(&self, pawn: &Entity) -> Option<(i32, i32, i32)> {
+        if !self.pawn_offset[0].is_some_and(|key| pawn.fields.contains_key(&key)) {
+            return None;
+        }
+        let coord = |axis: usize| {
+            let cell = i32::try_from(pawn.get_i64(self.pawn_cell[axis])).ok()?;
+            let world = awpy::cell_to_world(cell, pawn.get_f32(self.pawn_offset[axis]));
+            world.is_finite().then(|| world.round() as i32)
+        };
+        Some((coord(0)?, coord(1)?, coord(2)?))
     }
 
     fn resolve_controller<'a>(
@@ -206,18 +266,48 @@ fn side_from_team_num(team: i64) -> Option<Side> {
     }
 }
 
+/// Return `true` if `tick` should emit a ~4 Hz 2D replay frame for `round`.
+#[inline]
+pub(crate) fn is_replay_sample_tick(
+    round: &CompetitiveRound,
+    tick: i32,
+    sample_step: i32,
+    post_round_ticks: i32,
+) -> bool {
+    let stop_tick = round
+        .window_end_tick
+        .min(round.end_tick.saturating_add(post_round_ticks));
+    if tick == round.freeze_end_tick || tick == round.end_tick {
+        return true;
+    }
+    if tick >= stop_tick {
+        return false;
+    }
+    let offset = tick.saturating_sub(round.freeze_end_tick);
+    offset >= 0 && offset % sample_step == 0
+}
+
 /// Extract freeze-end equipment snapshots, shooter velocities at `weapon_fire` ticks,
-/// and enemy spotted rising edges in a single parallel property-filtered entity pass.
+/// enemy spotted rising edges, and ~4 Hz 2D replay player samples in a single parallel
+/// property-filtered entity pass.
 ///
-/// Only `CCSPlayerPawn` (10 scalar fields) and `CCSPlayerController` (4 scalar fields) are
-/// decoded; all weapon classes, grenade entities, and ~90% of pawn properties are skipped
-/// by wire length via `awpy`'s `PropertyFilter`.
+/// Only `CCSPlayerPawn` and `CCSPlayerController` scalar fields are decoded; all weapon
+/// classes, grenade entities, and unrelated pawn properties are skipped by wire length
+/// via `awpy`'s `PropertyFilter`.
 pub(crate) fn extract_tick_telemetry(
     parser: &Parser,
     comp_rounds: &[CompetitiveRound],
     shot_ticks: &HashSet<i32>,
+    tickrate: f64,
 ) -> TickTelemetry {
     let freeze_ticks: HashSet<i32> = comp_rounds.iter().map(|r| r.freeze_end_tick).collect();
+    let safe_tickrate = if tickrate.is_finite() && tickrate > 0.0 {
+        tickrate
+    } else {
+        64.0
+    };
+    let sample_step = (safe_tickrate / 4.0).round().max(1.0) as i32;
+    let post_round_ticks = (3.0 * safe_tickrate) as i32;
 
     let class_filter: HashSet<&str> = HashSet::from([PLAYER_PAWN_CLASS, PLAYER_CONTROLLER_CLASS]);
     let property_plan = vec![
@@ -238,6 +328,16 @@ pub(crate) fn extract_tick_telemetry(
                 "m_entitySpottedState.m_bSpottedByMask.0".to_string(),
                 "m_entitySpottedState.m_bSpottedByMask.1".to_string(),
                 "m_entitySpottedState.m_bSpottedByMask".to_string(),
+                format!("{ORIGIN_PATH}.m_cellX"),
+                format!("{ORIGIN_PATH}.m_cellY"),
+                format!("{ORIGIN_PATH}.m_cellZ"),
+                format!("{ORIGIN_PATH}.m_vecX"),
+                format!("{ORIGIN_PATH}.m_vecY"),
+                format!("{ORIGIN_PATH}.m_vecZ"),
+                "m_angEyeAngles".to_string(),
+                "m_bIsDefusing".to_string(),
+                "m_bIsScoped".to_string(),
+                "m_flFlashDuration".to_string(),
             ],
         ),
         (
@@ -276,6 +376,7 @@ pub(crate) fn extract_tick_telemetry(
                 let tick = ctx.tick();
                 let k = keys.get_or_insert_with(|| TelemetryKeys::resolve(ctx));
                 let entities = ctx.entities();
+                let live_round_idx = find_round_index(comp_rounds, tick);
 
                 // Seed spotted masks on the cold first tick of each segment so keyframe
                 // restarts never emit spurious rising-edge visibility events.
@@ -289,7 +390,7 @@ pub(crate) fn extract_tick_telemetry(
                         }
                     }
                 } else if k.has_spotted_mask() {
-                    let in_live_round = find_round_index(comp_rounds, tick).is_some();
+                    let in_live_round = live_round_idx.is_some();
                     let mut owners: Option<HashMap<EntityId, &Entity>> = None;
 
                     for &idx in entities.updated_indices() {
@@ -361,7 +462,10 @@ pub(crate) fn extract_tick_telemetry(
 
                 let is_freeze = freeze_ticks.contains(&tick);
                 let is_shot = shot_ticks.contains(&tick);
-                if !is_freeze && !is_shot {
+                let is_replay = live_round_idx.is_some_and(|idx| {
+                    is_replay_sample_tick(&comp_rounds[idx], tick, sample_step, post_round_ticks)
+                });
+                if !is_freeze && !is_shot && !is_replay {
                     return;
                 }
 
@@ -379,17 +483,19 @@ pub(crate) fn extract_tick_telemetry(
                     let steam_id = ctrl
                         .and_then(|c| c.get_u64(k.ctrl_steamid))
                         .filter(|&id| id > 0);
-
-                    if is_freeze {
+                    let side = if is_freeze || is_replay {
                         let ctrl_side = ctrl
                             .map(|c| c.get_i64(k.ctrl_team))
                             .filter(|&t| t > 0)
                             .and_then(side_from_team_num);
-                        let side = ctrl_side
+                        ctrl_side
                             .or_else(|| side_from_team_num(pawn_team))
-                            .or_else(|| {
-                                parse_side(awpy::team_name(pawn_team))
-                            });
+                            .or_else(|| parse_side(awpy::team_name(pawn_team)))
+                    } else {
+                        None
+                    };
+
+                    if is_freeze {
                         if let Some(side) = side {
                             let equip =
                                 i32::try_from(pawn.get_i64(k.pawn_equip)).unwrap_or_default().max(0)
@@ -426,6 +532,46 @@ pub(crate) fn extract_tick_telemetry(
                             );
                         }
                     }
+
+                    if is_replay {
+                        if let (Some(sid), Some(side), Some((x, y, z))) =
+                            (steam_id, side, k.read_world_pos(pawn))
+                        {
+                            let hp = i32::try_from(pawn.get_i64(k.pawn_health))
+                                .unwrap_or_default()
+                                .clamp(0, 100);
+                            let raw_yaw = pawn.get_qangle(k.pawn_angles)[1];
+                            let yaw_deg = if raw_yaw.is_finite() {
+                                raw_yaw.round() as i32
+                            } else {
+                                0
+                            };
+                            let mut flags = 0;
+                            if hp > 0 {
+                                flags |= REPLAY_FLAG_ALIVE;
+                                if pawn.get_bool(k.pawn_defusing) {
+                                    flags |= REPLAY_FLAG_DEFUSING;
+                                }
+                                if pawn.get_bool(k.pawn_scoped) {
+                                    flags |= REPLAY_FLAG_SCOPED;
+                                }
+                                if pawn.get_f32(k.pawn_flash_duration) > FLASH_MIN_DURATION {
+                                    flags |= REPLAY_FLAG_FLASHED;
+                                }
+                            }
+                            part.replay_samples.push(RawReplaySample {
+                                tick,
+                                steam_id: sid,
+                                side,
+                                x,
+                                y,
+                                z,
+                                yaw_deg,
+                                hp,
+                                flags,
+                            });
+                        }
+                    }
                 }
             },
         )?;
@@ -444,17 +590,20 @@ pub(crate) fn extract_tick_telemetry(
     let total_freezes: usize = parts.iter().map(|p| p.freeze_snapshots.len()).sum();
     let total_shots: usize = parts.iter().map(|p| p.shot_kinematics.len()).sum();
     let total_spotted: usize = parts.iter().map(|p| p.spotted_events.len()).sum();
+    let total_replay: usize = parts.iter().map(|p| p.replay_samples.len()).sum();
 
     let mut merged = TickTelemetry {
         freeze_snapshots: Vec::with_capacity(total_freezes),
         shot_kinematics: HashMap::with_capacity(total_shots),
         spotted_events: Vec::with_capacity(total_spotted),
+        replay_samples: Vec::with_capacity(total_replay),
     };
 
     for mut part in parts {
         merged.freeze_snapshots.append(&mut part.freeze_snapshots);
         merged.shot_kinematics.extend(part.shot_kinematics);
         merged.spotted_events.append(&mut part.spotted_events);
+        merged.replay_samples.append(&mut part.replay_samples);
     }
 
     merged

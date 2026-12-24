@@ -220,8 +220,11 @@ const state = {
 
   // Cached interactive geometry for delegated hover handlers
   currentTimelineCoords: [],
+  currentChartMetrics: null,
   currentDrawerSwings: [],
 };
+
+let replayViewer = null;
 
 // ============================================================================
 // 3. Cached DOM Registry
@@ -620,6 +623,8 @@ function applyTheme(theme) {
     'title',
     isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'
   );
+
+  replayViewer?.refreshTheme();
 }
 
 function initTheme() {
@@ -992,6 +997,7 @@ function loadMatchAnalysis(data, matchId = null) {
 
   state.analysis = data;
   state.currentMatchId = matchId;
+  replayViewer?.pause();
   hydrateLookups(data);
   state.selectedRound = data.rounds.length > 0 ? data.rounds[0].roundNumber : 1;
   closePlayerDrawer();
@@ -1164,6 +1170,10 @@ function setActiveTab(tabName) {
   if (!['scoreboard', 'aim', 'rounds'].includes(tabName)) return;
   if (state.activeTab === tabName) return;
 
+  if (state.activeTab === 'rounds' && tabName !== 'rounds') {
+    replayViewer?.pause();
+  }
+
   state.activeTab = tabName;
   hideTooltip();
 
@@ -1182,6 +1192,9 @@ function setActiveTab(tabName) {
   }
 
   renderActiveTabIfDirty();
+  if (tabName === 'rounds') {
+    replayViewer?.resizeAndRender();
+  }
 }
 
 function renderActiveTabIfDirty() {
@@ -1786,6 +1799,13 @@ function renderSelectedRound() {
     dom['event-ledger'].innerHTML = '';
     dom['ledger-count'].textContent = '0 events';
     state.currentTimelineCoords = [];
+    state.currentChartMetrics = null;
+    replayViewer?.loadRound({
+      mapName: state.analysis?.matchInfo?.mapName || '',
+      round: null,
+      ctTeamName: 'Counter-Terrorists',
+      tTeamName: 'Terrorists',
+    });
     return;
   }
 
@@ -1836,12 +1856,36 @@ function renderSelectedRound() {
 
   renderWinProbChart(r);
   renderEventLedger(r);
+  replayViewer?.loadRound({
+    mapName: state.analysis?.matchInfo?.mapName || '',
+    round: r,
+    ctTeamName,
+    tTeamName,
+  });
+}
+
+function updateWinProbPlayhead(tSec) {
+  const line = document.getElementById('win-prob-playhead');
+  const m = state.currentChartMetrics;
+  if (!line || !m) return;
+
+  if (tSec === null || tSec === undefined || !Number.isFinite(tSec)) {
+    line.classList.add('hidden');
+    return;
+  }
+
+  const clampedT = Math.max(0, Math.min(m.maxTime, tSec));
+  const x = m.padLeft + (clampedT / m.maxTime) * m.plotW;
+  line.setAttribute('x1', x.toFixed(1));
+  line.setAttribute('x2', x.toFixed(1));
+  line.classList.remove('hidden');
 }
 
 function renderWinProbChart(round) {
   const timeline = Array.isArray(round.winProbTimeline) ? round.winProbTimeline : [];
   if (timeline.length === 0) {
     state.currentTimelineCoords = [];
+    state.currentChartMetrics = null;
     dom['win-prob-chart'].innerHTML =
       '<div class="empty-table-msg">No win-probability timeline points recorded for this round.</div>';
     return;
@@ -1854,12 +1898,14 @@ function renderWinProbChart(round) {
     label: pt.label || 'State update',
   }));
 
-  const maxTime = Math.max(20, ...points.map((p) => p.t));
+  const maxTime = Math.max(20, num(round.replay?.durationSeconds, 0), ...points.map((p) => p.t));
   const width = 620;
   const height = 256;
   const pad = { top: 18, right: 20, bottom: 30, left: 46 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
+
+  state.currentChartMetrics = { padLeft: pad.left, plotW, padTop: pad.top, plotH, maxTime };
 
   const xOf = (t) => pad.left + (t / maxTime) * plotW;
   const yOf = (p) => pad.top + (1 - p) * plotH;
@@ -1940,6 +1986,15 @@ function renderWinProbChart(round) {
           `
         )
         .join('')}
+
+      <line
+        id="win-prob-playhead"
+        class="win-prob-playhead hidden"
+        x1="${pad.left}"
+        y1="${pad.top}"
+        x2="${pad.left}"
+        y2="${pad.top + plotH}"
+      ></line>
 
       ${coords
         .map((pt, i) => {
@@ -2863,10 +2918,40 @@ function bindEvents() {
 
   dom['win-prob-chart'].addEventListener('focusout', deactivateChartNode);
 
+  dom['win-prob-chart'].addEventListener('click', (evt) => {
+    const group = evt.target.closest('.chart-node-group');
+    if (!group || !replayViewer?.hasReplay()) return;
+    const tSec = Number(group.dataset.ptTime);
+    if (Number.isFinite(tSec)) {
+      replayViewer.seek(tSec);
+    }
+  });
+
+  dom['win-prob-chart'].addEventListener('keydown', (evt) => {
+    if (evt.key !== 'Enter' && evt.key !== ' ') return;
+    const group = evt.target.closest('.chart-node-group');
+    if (!group || !replayViewer?.hasReplay()) return;
+    const tSec = Number(group.dataset.ptTime);
+    if (Number.isFinite(tSec)) {
+      evt.preventDefault();
+      replayViewer.seek(tSec);
+    }
+  });
+
   // Delegated Event Ledger click & cross-highlight
   dom['event-ledger'].addEventListener('click', (evt) => {
     const btn = evt.target.closest('button[data-steam-id]');
-    if (btn?.dataset.steamId) openPlayerDrawer(btn.dataset.steamId);
+    if (btn?.dataset.steamId) {
+      openPlayerDrawer(btn.dataset.steamId);
+      return;
+    }
+    const row = evt.target.closest('.ledger-row');
+    if (row && replayViewer?.hasReplay()) {
+      const tSec = Number(row.dataset.eventTime);
+      if (Number.isFinite(tSec)) {
+        replayViewer.seek(tSec);
+      }
+    }
   });
 
   dom['event-ledger'].addEventListener('mouseover', (evt) => {
@@ -2922,19 +3007,44 @@ function bindEvents() {
     selectRound(targetRound, true);
   });
 
-  // Escape closes active overlay in priority order
+  // Global keyboard shortcuts: Escape closes active overlay; Space toggles 2D replay on Rounds tab
   document.addEventListener('keydown', (evt) => {
-    if (evt.key !== 'Escape') return;
-    if (state.autoUploadOpen) {
-      closeAutoUploadModal();
-    } else if (state.activePlayerId !== null) {
-      closePlayerDrawer();
-    } else if (state.matchesMenuOpen) {
-      closeMatchesMenu();
+    if (evt.key === 'Escape') {
+      if (state.autoUploadOpen) {
+        closeAutoUploadModal();
+      } else if (state.activePlayerId !== null) {
+        closePlayerDrawer();
+      } else if (state.matchesMenuOpen) {
+        closeMatchesMenu();
+      }
+      return;
+    }
+
+    if (
+      (evt.code === 'Space' || evt.key === ' ') &&
+      state.activeTab === 'rounds' &&
+      !state.autoUploadOpen &&
+      state.activePlayerId === null &&
+      !state.matchesMenuOpen &&
+      replayViewer?.hasReplay()
+    ) {
+      const el = document.activeElement;
+      const tag = el?.tagName?.toUpperCase() || '';
+      const isTextInput =
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        (tag === 'INPUT' && el.type !== 'range') ||
+        Boolean(el?.isContentEditable);
+      const isInteractive = tag === 'BUTTON' || tag === 'A' || el?.getAttribute?.('role') === 'button';
+      if (!isTextInput && !isInteractive) {
+        evt.preventDefault();
+        replayViewer.togglePlay();
+      }
     }
   });
 
   window.addEventListener('beforeunload', () => {
+    replayViewer?.pause();
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
@@ -2949,6 +3059,12 @@ function bindEvents() {
 document.addEventListener('DOMContentLoaded', () => {
   cacheDom();
   initTheme();
+  if (window.DesertReplay) {
+    replayViewer = window.DesertReplay.create({
+      onTimeUpdate: (t) => updateWinProbPlayhead(t),
+      isVisible: () => state.activeTab === 'rounds',
+    });
+  }
   bindEvents();
   renderWatchStatus();
   fetchSampleMatch();
