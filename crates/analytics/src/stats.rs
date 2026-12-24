@@ -17,11 +17,30 @@ use crate::win_prob::{classify_buy_type, compute_econ_diff_ratio, ct_win_prob};
 /// Standard HLTV trade window in seconds.
 const TRADE_WINDOW_SECONDS: f64 = 5.0;
 
+/// Fraction of raw win-probability delta credited directly to kill actors;
+/// the remaining share flows into the round-end team conservation pool.
+const KILL_SWING_SCALE: f64 = 0.62;
+
+/// Fraction of raw win-probability delta credited directly to bomb plant / defuse actors.
+const BOMB_EVENT_SWING_SCALE: f64 = 0.62;
+
+/// Damping factor applied to positive kill/plant swing earned by the losing side
+/// of a round (HLTV Rating 3.0 limits Round Swing gained in lost rounds).
+const LOST_ROUND_SWING_DAMP: f64 = 0.35;
+
+/// Share of residual round-end team swing distributed equally across all players
+/// on that side (the remaining `1.0 - ROUND_OUTCOME_TEAM_SHARE` goes to survivors /
+/// post-plant contributors).
+const ROUND_OUTCOME_TEAM_SHARE: f64 = 0.60;
+
 /// Fraction of positive kill swing awarded to the killer when an assister is present.
 const KILLER_ASSISTED_SWING_SHARE: f64 = 0.75;
 
 /// Fraction of positive kill swing awarded to an enemy assister / flash assister.
 const ASSISTER_SWING_SHARE: f64 = 0.25;
+
+/// HLTV Rating 3.0 minimum effective enemy damage required for a damage assist / KAST assist.
+const HLTV_ASSIST_MIN_DAMAGE: u32 = 40;
 
 /// HLTV Rating 3.0 (Oct 2026): kills occurring when fewer than 10 seconds remain on the
 /// 40s C4 timer (`> 30s` after plant) do not contribute Round Swing when the bomb explodes.
@@ -120,18 +139,22 @@ struct RoundPlayerState {
 
 /// Reusable scratch buffers across rounds to eliminate per-round heap churn.
 struct RoundScratch {
+    n_players: usize,
     alive_side: Vec<Option<Side>>,
     round_state: Vec<RoundPlayerState>,
     victim_hp: Vec<i32>,
+    pair_damage: Vec<u32>,
     recent_deaths: Vec<RecentDeath>,
 }
 
 impl RoundScratch {
     fn new(n_players: usize) -> Self {
         Self {
+            n_players,
             alive_side: vec![None; n_players],
             round_state: vec![RoundPlayerState::default(); n_players],
             victim_hp: vec![100; n_players],
+            pair_damage: vec![0; n_players.saturating_mul(n_players)],
             recent_deaths: Vec::with_capacity(12),
         }
     }
@@ -149,8 +172,24 @@ impl RoundScratch {
             self.round_state[idx] = RoundPlayerState::default();
             self.victim_hp[idx] = 100;
         }
+        self.pair_damage.fill(0);
         self.recent_deaths.clear();
         (ct_alive, t_alive)
+    }
+
+    #[inline]
+    fn add_pair_damage(&mut self, att_idx: usize, vic_idx: usize, dmg: u32) {
+        if let Some(slot) = self.pair_damage.get_mut(att_idx * self.n_players + vic_idx) {
+            *slot = slot.saturating_add(dmg);
+        }
+    }
+
+    #[inline]
+    fn get_pair_damage(&self, att_idx: usize, vic_idx: usize) -> u32 {
+        self.pair_damage
+            .get(att_idx * self.n_players + vic_idx)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -415,11 +454,60 @@ fn analyze_round(
 ) -> RoundAnalysis {
     let (mut ct_alive, mut t_alive) = scratch.reset(accums, round);
 
+    // Aggregate enemy damage up front (capped to each victim's 100 HP pool per round)
+    // so per-(attacker, victim) damage is available for HLTV 3.0 40-damage assist checks.
+    let has_damage_events = !round.damages.is_empty();
+    let mut sorted_damages: Vec<&ParsedDamage> = Vec::with_capacity(round.damages.len());
+    sorted_damages.extend(round.damages.iter());
+    sorted_damages.sort_by_key(|d| d.tick);
+
+    for dmg in sorted_damages {
+        let Some(att_id) = dmg.attacker_steam_id.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if att_id == dmg.victim_steam_id || dmg.attacker_side == Some(dmg.victim_side) {
+            continue;
+        }
+        if dmg.dmg_health <= 0 {
+            continue;
+        }
+        let (Some(&att_idx), Some(&vic_idx)) = (
+            id_to_idx.get(att_id),
+            id_to_idx.get(dmg.victim_steam_id.as_str()),
+        ) else {
+            continue;
+        };
+        if att_idx == vic_idx {
+            continue;
+        }
+
+        let hp = &mut scratch.victim_hp[vic_idx];
+        let effective = dmg.dmg_health.min(*hp).max(0);
+        *hp -= effective;
+        if effective == 0 {
+            continue;
+        }
+
+        let eff_u32 = effective as u32;
+        scratch.round_state[att_idx].damage += eff_u32;
+        scratch.add_pair_damage(att_idx, vic_idx, eff_u32);
+        let acc = &mut accums[att_idx];
+        acc.damage += eff_u32;
+        let side = dmg
+            .attacker_side
+            .unwrap_or_else(|| side_for_team(round, acc.team));
+        acc.side_mut(side).damage += eff_u32;
+        if is_utility_weapon(&dmg.weapon) {
+            acc.utility_damage += eff_u32;
+        }
+    }
+
     let econ_ratio = compute_econ_diff_ratio(round.ct_equip_value, round.t_equip_value);
     let mut bomb_planted = false;
     let mut bomb_defused = false;
     let mut round_decided = false;
     let mut current_ct_prob = ct_win_prob(ct_alive.min(5), t_alive.min(5), false, econ_ratio);
+    let p_start = current_ct_prob;
 
     let event_cap = round.kills.len() + round.bomb_events.len();
     let mut win_prob_timeline = Vec::with_capacity(event_cap + 2);
@@ -528,8 +616,10 @@ fn analyze_round(
                         .unwrap_or_else(|| kill.victim_side.opposite());
 
                     // Positive win-probability gain for attacker's team (0.0 for post-round /
-                    // late-bomb exit kills; never negative on a kill per HLTV Oct 2026).
-                    let team_gain_pct = if freeze_prob {
+                    // late-bomb exit kills; never negative on a kill per HLTV Oct 2026),
+                    // scaled for team conservation and damped when the attacker's side loses
+                    // the round (HLTV Rating 3.0).
+                    let raw_team_gain_pct = if freeze_prob {
                         0.0
                     } else {
                         match att_side {
@@ -538,8 +628,16 @@ fn analyze_round(
                         }
                         .max(0.0)
                     };
+                    let outcome_damp = if att_side == round.winner_side {
+                        1.0
+                    } else {
+                        LOST_ROUND_SWING_DAMP
+                    };
+                    let team_gain_pct = raw_team_gain_pct * KILL_SWING_SCALE * outcome_damp;
 
-                    // Valid teammate assister check.
+                    // Valid teammate assister check (HLTV Rating 3.0 requires >= 40 damage for
+                    // damage assists / KAST assists when damage events are available, while
+                    // flash assists count for flash_assists and kill-swing sharing).
                     let valid_assister_idx = kill
                         .assister_steam_id
                         .as_deref()
@@ -552,13 +650,22 @@ fn analyze_round(
                         });
 
                     if let Some(assister_idx) = valid_assister_idx {
-                        actor_swing_pct = team_gain_pct * KILLER_ASSISTED_SWING_SHARE;
-                        let assister_swing = team_gain_pct * ASSISTER_SWING_SHARE;
-                        scratch.round_state[assister_idx].swing += assister_swing;
-                        scratch.round_state[assister_idx].had_assist = true;
-                        accums[assister_idx].assists += 1;
-                        if kill.assisted_flash {
-                            accums[assister_idx].flash_assists += 1;
+                        let pair_dmg = scratch.get_pair_damage(assister_idx, vic_idx);
+                        let meets_dmg_assist =
+                            !has_damage_events || pair_dmg >= HLTV_ASSIST_MIN_DAMAGE;
+                        if kill.assisted_flash || meets_dmg_assist {
+                            actor_swing_pct = team_gain_pct * KILLER_ASSISTED_SWING_SHARE;
+                            let assister_swing = team_gain_pct * ASSISTER_SWING_SHARE;
+                            scratch.round_state[assister_idx].swing += assister_swing;
+                            accums[assister_idx].assists += 1;
+                            if kill.assisted_flash {
+                                accums[assister_idx].flash_assists += 1;
+                            }
+                            if meets_dmg_assist {
+                                scratch.round_state[assister_idx].had_assist = true;
+                            }
+                        } else {
+                            actor_swing_pct = team_gain_pct;
                         }
                     } else {
                         actor_swing_pct = team_gain_pct;
@@ -754,7 +861,13 @@ fn analyze_round(
                         };
                         current_ct_prob = p_after;
 
-                        let t_gain_pct = ((p_before - p_after) * 100.0).max(0.0);
+                        let raw_t_gain_pct = ((p_before - p_after) * 100.0).max(0.0);
+                        let plant_damp = if round.winner_side == Side::T {
+                            1.0
+                        } else {
+                            LOST_ROUND_SWING_DAMP
+                        };
+                        let t_gain_pct = raw_t_gain_pct * BOMB_EVENT_SWING_SCALE * plant_damp;
                         if t_gain_pct > 0.0 {
                             if let Some(p_idx) = actor_idx {
                                 scratch.round_state[p_idx].swing += t_gain_pct;
@@ -816,7 +929,13 @@ fn analyze_round(
                         let p_after = 1.0;
                         current_ct_prob = p_after;
 
-                        let ct_gain_pct = ((p_after - p_before) * 100.0).max(0.0);
+                        let raw_ct_gain_pct = ((p_after - p_before) * 100.0).max(0.0);
+                        let defuse_damp = if round.winner_side == Side::Ct {
+                            1.0
+                        } else {
+                            LOST_ROUND_SWING_DAMP
+                        };
+                        let ct_gain_pct = raw_ct_gain_pct * BOMB_EVENT_SWING_SCALE * defuse_damp;
                         if ct_gain_pct > 0.0 {
                             if let Some(p_idx) = actor_idx {
                                 scratch.round_state[p_idx].swing += ct_gain_pct;
@@ -872,42 +991,9 @@ fn analyze_round(
                         let p_after = 0.0;
                         current_ct_prob = p_after;
 
-                        let t_gain_pct = (p_before * 100.0).max(0.0);
-                        if t_gain_pct > 0.0 {
-                            // HLTV Rating 3.0 (Oct 2026): distribute excess detonation swing
-                            // among post-plant T contributors (planter + post-plant killers),
-                            // mirrored negatively across surviving CTs for strict zero-sum.
-                            let contrib_count = accums
-                                .iter()
-                                .enumerate()
-                                .filter(|(idx, acc)| {
-                                    side_for_team(round, acc.team) == Side::T
-                                        && scratch.round_state[*idx].post_plant_contrib
-                                })
-                                .count();
-                            if contrib_count > 0 {
-                                let share = t_gain_pct / contrib_count as f64;
-                                for (idx, acc) in accums.iter().enumerate() {
-                                    if side_for_team(round, acc.team) == Side::T
-                                        && scratch.round_state[idx].post_plant_contrib
-                                    {
-                                        scratch.round_state[idx].swing += share;
-                                    }
-                                }
-                            } else {
-                                distribute_side_swing(
-                                    round, accums, scratch, Side::T, true, t_gain_pct,
-                                );
-                            }
-                            distribute_side_swing(
-                                round,
-                                accums,
-                                scratch,
-                                Side::Ct,
-                                true,
-                                -t_gain_pct,
-                            );
-                        }
+                        // Explosion swing is distributed via the exact round-end conservation
+                        // closure below (60% winning team, 40% post-plant contributors).
+                        let t_gain_pct = (p_before * 100.0).max(0.0) * BOMB_EVENT_SWING_SCALE;
 
                         win_prob_timeline.push(WinProbPoint {
                             time_seconds: round2(bomb.time_seconds),
@@ -940,20 +1026,49 @@ fn analyze_round(
         }
     }
 
-    // Resolve round end onto the win probability timeline and close any residual win-prob
-    // gap strictly zero-sum between winning and losing sides.
+    // Resolve round end onto the win probability timeline and enforce exact team Round Swing
+    // conservation: winning side sums to +(1 - p_win_start) * 100%, losing side sums to
+    // -(1 - p_win_start) * 100%, and all 10 players sum strictly to 0.00%.
     let final_ct_prob = match round.winner_side {
         Side::Ct => 1.0,
         Side::T => 0.0,
     };
 
-    let residual_win_pct = match round.winner_side {
-        Side::Ct => (1.0 - current_ct_prob) * 100.0,
-        Side::T => current_ct_prob * 100.0,
+    let p_win_start = match round.winner_side {
+        Side::Ct => p_start,
+        Side::T => 1.0 - p_start,
     };
-    if residual_win_pct > 1e-4 {
-        let loser_side = round.winner_side.opposite();
+    let target_win_total = (1.0 - p_win_start) * 100.0;
+    let target_lose_total = -target_win_total;
+    let loser_side = round.winner_side.opposite();
+
+    let mut cur_win_total = 0.0;
+    let mut cur_lose_total = 0.0;
+    for (idx, acc) in accums.iter().enumerate() {
+        let side = side_for_team(round, acc.team);
+        if side == round.winner_side {
+            cur_win_total += scratch.round_state[idx].swing;
+        } else {
+            cur_lose_total += scratch.round_state[idx].swing;
+        }
+    }
+
+    let rem_win = target_win_total - cur_win_total;
+    let rem_lose = target_lose_total - cur_lose_total;
+    let contrib_frac = 1.0 - ROUND_OUTCOME_TEAM_SHARE;
+
+    if rem_win.abs() > 1e-6 {
+        distribute_side_swing(
+            round,
+            accums,
+            scratch,
+            round.winner_side,
+            false,
+            rem_win * ROUND_OUTCOME_TEAM_SHARE,
+        );
+        let win_contrib = rem_win * contrib_frac;
         if round.end_reason == RoundEndReason::BombExploded && round.winner_side == Side::T {
+            // HLTV Rating 3.0 (Oct 2026): credit post-plant T contributors on C4 detonation.
             let contrib_count = accums
                 .iter()
                 .enumerate()
@@ -963,7 +1078,7 @@ fn analyze_round(
                 })
                 .count();
             if contrib_count > 0 {
-                let share = residual_win_pct / contrib_count as f64;
+                let share = win_contrib / contrib_count as f64;
                 for (idx, acc) in accums.iter().enumerate() {
                     if side_for_team(round, acc.team) == Side::T
                         && scratch.round_state[idx].post_plant_contrib
@@ -972,7 +1087,7 @@ fn analyze_round(
                     }
                 }
             } else {
-                distribute_side_swing(round, accums, scratch, Side::T, true, residual_win_pct);
+                distribute_side_swing(round, accums, scratch, Side::T, true, win_contrib);
             }
         } else {
             distribute_side_swing(
@@ -981,10 +1096,21 @@ fn analyze_round(
                 scratch,
                 round.winner_side,
                 true,
-                residual_win_pct,
+                win_contrib,
             );
         }
-        distribute_side_swing(round, accums, scratch, loser_side, true, -residual_win_pct);
+    }
+
+    if rem_lose.abs() > 1e-6 {
+        distribute_side_swing(
+            round,
+            accums,
+            scratch,
+            loser_side,
+            false,
+            rem_lose * ROUND_OUTCOME_TEAM_SHARE,
+        );
+        distribute_side_swing(round, accums, scratch, loser_side, true, rem_lose * contrib_frac);
     }
 
     let last_time = win_prob_timeline
@@ -1008,51 +1134,6 @@ fn analyze_round(
             ct_win_prob: final_ct_prob,
             label: end_label.to_string(),
         });
-    }
-
-    // Aggregate enemy damage (capped to each victim's 100 HP pool per round) & utility damage.
-    let mut sorted_damages: Vec<&ParsedDamage> = Vec::with_capacity(round.damages.len());
-    sorted_damages.extend(round.damages.iter());
-    sorted_damages.sort_by_key(|d| d.tick);
-
-    for dmg in sorted_damages {
-        let Some(att_id) = dmg.attacker_steam_id.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if att_id == dmg.victim_steam_id || dmg.attacker_side == Some(dmg.victim_side) {
-            continue;
-        }
-        if dmg.dmg_health <= 0 {
-            continue;
-        }
-        let (Some(&att_idx), Some(&vic_idx)) = (
-            id_to_idx.get(att_id),
-            id_to_idx.get(dmg.victim_steam_id.as_str()),
-        ) else {
-            continue;
-        };
-        if att_idx == vic_idx {
-            continue;
-        }
-
-        let hp = &mut scratch.victim_hp[vic_idx];
-        let effective = dmg.dmg_health.min(*hp).max(0);
-        *hp -= effective;
-        if effective == 0 {
-            continue;
-        }
-
-        let eff_u32 = effective as u32;
-        scratch.round_state[att_idx].damage += eff_u32;
-        let acc = &mut accums[att_idx];
-        acc.damage += eff_u32;
-        let side = dmg
-            .attacker_side
-            .unwrap_or_else(|| side_for_team(round, acc.team));
-        acc.side_mut(side).damage += eff_u32;
-        if is_utility_weapon(&dmg.weapon) {
-            acc.utility_damage += eff_u32;
-        }
     }
 
     // Aggregate enemy flashbang blinds (>= 1.0s).

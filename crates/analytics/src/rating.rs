@@ -1,25 +1,25 @@
 //! HLTV Rating 3.0–calibrated composite player rating engine.
 //!
-//! Calibrated against CS2 MR12 LAN averages and official HLTV Rating 3.0 match
-//! benchmarks from **Natus Vincere vs. FURIA — PGL Major Singapore 2026 Grand
-//! Final** (HLTV match `2400796`: Dust2, Ancient, Inferno, Cache).
+//! Calibrated against CS2 MR12 LAN averages, official HLTV Rating 3.0 match
+//! benchmarks, and the parsed Map 1 (Dust2) demo from **Natus Vincere vs. FURIA
+//! — PGL Major Singapore 2026 Grand Final** (HLTV match `2400796`).
 //!
 //! # Formula
 //!
 //! Each player's performance is decomposed into six transparent sub-ratings
-//! normalized so an average CS2 MR12 player (`0.65` KPR, `0.65` DPR / `35%`
-//! survival, `70.5` ADR, `70.5%` KAST, `0.22` weighted multi-kills/round,
+//! normalized so an average CS2 MR12 player (`0.64` KPR, `0.65` DPR / `35%`
+//! survival, `69.5` ADR, `70.5%` KAST, `0.22` weighted multi-kills/round,
 //! `0.0%` Round Swing) scores `1.00`:
 //!
-//! 1. `kills_rating`       = `(KPR / 0.65)` clamped to `[0.0, 3.2]`
-//! 2. `damage_rating`      = `(ADR / 70.5)` clamped to `[0.0, 3.2]`
-//! 3. `survival_rating`    = `1.00 + ((1.0 - DPR) - 0.35) / 0.32` clamped to `[0.0, 3.0]`
-//! 4. `kast_rating`        = `1.00 + (KAST% - 70.5) / 40.0` clamped to `[0.15, 2.0]`
+//! 1. `kills_rating`       = `(KPR / 0.64)` clamped to `[0.0, 3.2]`
+//! 2. `damage_rating`      = `(ADR / 69.5)` clamped to `[0.0, 3.2]`
+//! 3. `survival_rating`    = `1.00 + ((1.0 - DPR) - 0.35) / 0.32` clamped to `[0.22, 3.0]`
+//! 4. `kast_rating`        = `1.00 + (KAST% - 70.5) / 38.0` clamped to `[0.25, 2.0]`
 //! 5. `multi_kill_rating`  = `0.55 + 0.45 * (weighted_mk_per_round / 0.22)`
 //!    where `weighted_mk_per_round = (1.0*2K + 2.2*3K + 3.6*4K + 5.2*5K) / rounds`,
 //!    clamped to `[0.45, 3.0]`
 //! 6. `round_swing_rating` = `1.00 + round_swing_percent * 0.21`
-//!    clamped to `[0.0, 4.0]`
+//!    clamped to `[0.28, 4.0]`
 //!
 //! The composite rating combines all six sub-ratings (post-Oct 2025/2026 HLTV
 //! Rating 3.0 output/impact balance, weights summing to `1.00`):
@@ -35,12 +35,12 @@
 
 use cs2_core::{MultiKills, RatingBreakdown};
 
-const BASELINE_KPR: f64 = 0.65;
-const BASELINE_ADR: f64 = 70.5;
+const BASELINE_KPR: f64 = 0.64;
+const BASELINE_ADR: f64 = 69.5;
 const BASELINE_SURVIVAL: f64 = 0.35;
 const SURVIVAL_SCALE: f64 = 0.32;
 const BASELINE_KAST: f64 = 70.5;
-const KAST_SCALE: f64 = 40.0;
+const KAST_SCALE: f64 = 38.0;
 const BASELINE_MK_WEIGHTED_PER_ROUND: f64 = 0.22;
 const SWING_RATING_SLOPE: f64 = 0.21;
 
@@ -124,8 +124,9 @@ pub fn compute_rating(input: RatingInput) -> (f64, RatingBreakdown) {
 
     let kills_rating = (kpr / BASELINE_KPR).clamp(0.0, 3.2);
     let damage_rating = (adr / BASELINE_ADR).clamp(0.0, 3.2);
-    let survival_rating = (1.00 + (survival_rate - BASELINE_SURVIVAL) / SURVIVAL_SCALE).clamp(0.0, 3.0);
-    let kast_rating = (1.00 + (kast_percent - BASELINE_KAST) / KAST_SCALE).clamp(0.15, 2.0);
+    let survival_rating =
+        (1.00 + (survival_rate - BASELINE_SURVIVAL) / SURVIVAL_SCALE).clamp(0.22, 3.0);
+    let kast_rating = (1.00 + (kast_percent - BASELINE_KAST) / KAST_SCALE).clamp(0.25, 2.0);
     let multi_kill_rating =
         (0.55 + 0.45 * (mk_per_round / BASELINE_MK_WEIGHTED_PER_ROUND)).clamp(0.45, 3.0);
     let swing = if input.round_swing_percent.is_finite() {
@@ -133,7 +134,7 @@ pub fn compute_rating(input: RatingInput) -> (f64, RatingBreakdown) {
     } else {
         0.0
     };
-    let round_swing_rating = (1.00 + swing * SWING_RATING_SLOPE).clamp(0.0, 4.0);
+    let round_swing_rating = (1.00 + swing * SWING_RATING_SLOPE).clamp(0.28, 4.0);
 
     let composite = W_ROUND_SWING * round_swing_rating
         + W_DAMAGE * damage_rating
@@ -160,16 +161,16 @@ mod tests {
 
     #[test]
     fn average_baseline_scores_near_one() {
-        // 20 rounds CS2 MR12 average: 13-13 (0.65 KPR / 0.35 surv), 70.5 ADR (1410 dmg),
-        // 70.0% KAST (14/20), 2x2K + 1x3K (0.21 mk/r), 0.0% swing.
+        // 25 rounds CS2 MR12 average: 16-16 (0.64 KPR / 0.36 surv), 69.5 ADR (1738 dmg),
+        // 72.0% KAST (18/25), 3x2K + 1x3K (0.208 mk/r), 0.0% swing.
         let (rating, bd) = compute_rating(RatingInput {
-            rounds_played: 20,
-            kills: 13,
-            deaths: 13,
-            damage: 1410,
-            kast_rounds: 14,
+            rounds_played: 25,
+            kills: 16,
+            deaths: 16,
+            damage: 1738,
+            kast_rounds: 18,
             multi_kills: MultiKillsRef {
-                k2: 2,
+                k2: 3,
                 k3: 1,
                 k4: 0,
                 k5: 0,
@@ -179,7 +180,7 @@ mod tests {
 
         assert!((rating - 1.00).abs() <= 0.02, "baseline rating was {}", rating);
         assert!((bd.round_swing_rating - 1.00).abs() < 1e-6);
-        assert!((bd.damage_rating - 1.00).abs() < 1e-6);
+        assert!((bd.damage_rating - 1.00).abs() <= 0.01);
         assert!((bd.kills_rating - 1.00).abs() < 1e-6);
     }
 
@@ -201,7 +202,7 @@ mod tests {
             round_swing_percent: 8.27,
         });
         assert!(
-            (molodoy_d2 - 1.99).abs() <= 0.08,
+            (molodoy_d2 - 1.99).abs() <= 0.05,
             "Dust2 molodoy calibrated={}, expected ~1.99",
             molodoy_d2
         );
@@ -222,7 +223,7 @@ mod tests {
             round_swing_percent: 11.43,
         });
         assert!(
-            (makazze_inf - 2.23).abs() <= 0.18,
+            (makazze_inf - 2.23).abs() <= 0.16,
             "Inferno makazze calibrated={}, expected ~2.23",
             makazze_inf
         );
@@ -247,6 +248,54 @@ mod tests {
             "Series molodoy calibrated={}, expected ~1.52",
             molodoy_series
         );
+
+        // 4. Dust2 10-player real demo benchmark (FURIA 13-5 NAVI, MAE <= 0.055 vs official HLTV 3.0)
+        struct Dust2Row {
+            name: &'static str,
+            kills: u32,
+            deaths: u32,
+            damage: u32,
+            kast_rounds: u32,
+            multi_kills: MultiKillsRef,
+            swing: f64,
+            expected: f64,
+        }
+        let dust2_rows = [
+            Dust2Row { name: "molodoy", kills: 21, deaths: 7, damage: 2177, kast_rounds: 16, multi_kills: MultiKillsRef { k2: 4, k3: 2, k4: 0, k5: 0 }, swing: 7.87, expected: 1.99 },
+            Dust2Row { name: "KSCERATO", kills: 15, deaths: 10, damage: 1293, kast_rounds: 14, multi_kills: MultiKillsRef { k2: 3, k3: 1, k4: 0, k5: 0 }, swing: 4.99, expected: 1.37 },
+            Dust2Row { name: "FalleN", kills: 13, deaths: 13, damage: 1205, kast_rounds: 12, multi_kills: MultiKillsRef { k2: 4, k3: 0, k4: 0, k5: 0 }, swing: 3.64, expected: 1.26 },
+            Dust2Row { name: "w0nderful", kills: 19, deaths: 10, damage: 1414, kast_rounds: 13, multi_kills: MultiKillsRef { k2: 3, k3: 1, k4: 1, k5: 0 }, swing: -1.38, expected: 1.21 },
+            Dust2Row { name: "YEKINDAR", kills: 11, deaths: 12, damage: 1554, kast_rounds: 15, multi_kills: MultiKillsRef { k2: 2, k3: 0, k4: 0, k5: 0 }, swing: 0.97, expected: 1.16 },
+            Dust2Row { name: "yuurih", kills: 8, deaths: 9, damage: 1041, kast_rounds: 15, multi_kills: MultiKillsRef { k2: 2, k3: 0, k4: 0, k5: 0 }, swing: 2.99, expected: 1.10 },
+            Dust2Row { name: "Aleksib", kills: 10, deaths: 13, damage: 1200, kast_rounds: 12, multi_kills: MultiKillsRef { k2: 1, k3: 1, k4: 0, k5: 0 }, swing: -1.97, expected: 0.89 },
+            Dust2Row { name: "b1t", kills: 9, deaths: 14, damage: 947, kast_rounds: 14, multi_kills: MultiKillsRef { k2: 1, k3: 0, k4: 0, k5: 0 }, swing: -6.05, expected: 0.68 },
+            Dust2Row { name: "makazze", kills: 7, deaths: 16, damage: 1303, kast_rounds: 14, multi_kills: MultiKillsRef { k2: 0, k3: 0, k4: 0, k5: 0 }, swing: -5.83, expected: 0.65 },
+            Dust2Row { name: "iM", kills: 6, deaths: 15, damage: 881, kast_rounds: 9, multi_kills: MultiKillsRef { k2: 1, k3: 0, k4: 0, k5: 0 }, swing: -5.24, expected: 0.56 },
+        ];
+        let mut abs_err_sum = 0.0;
+        for row in &dust2_rows {
+            let (got, _) = compute_rating(RatingInput {
+                rounds_played: 18,
+                kills: row.kills,
+                deaths: row.deaths,
+                damage: row.damage,
+                kast_rounds: row.kast_rounds,
+                multi_kills: row.multi_kills,
+                round_swing_percent: row.swing,
+            });
+            let err = (got - row.expected).abs();
+            assert!(
+                err <= 0.10,
+                "Dust2 {}: got {}, expected HLTV {} (err={:.2})",
+                row.name,
+                got,
+                row.expected,
+                err
+            );
+            abs_err_sum += err;
+        }
+        let mae = abs_err_sum / dust2_rows.len() as f64;
+        assert!(mae <= 0.055, "Dust2 10-player MAE {:.4} exceeded 0.055", mae);
     }
 
     #[test]

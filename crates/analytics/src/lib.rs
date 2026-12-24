@@ -200,11 +200,11 @@ mod tests {
         let kill_ev = &r1.events[0];
         assert_eq!(kill_ev.event_type, "kill");
         assert!(kill_ev.is_opening);
-        assert!(kill_ev.actor_swing_percent > 15.0);
-        assert!(kill_ev.target_swing_percent < -15.0);
+        assert!(kill_ev.actor_swing_percent > 10.0);
+        assert!(kill_ev.target_swing_percent < -10.0);
 
         let plant_ev = r1.events.iter().find(|e| e.event_type == "bomb_planted").unwrap();
-        assert!(plant_ev.actor_swing_percent > 10.0);
+        assert!(plant_ev.actor_swing_percent > 3.0);
         assert!(plant_ev.ct_win_prob_after < plant_ev.ct_win_prob_before);
 
         let defuse_ev = r1.events.iter().find(|e| e.event_type == "bomb_defused").unwrap();
@@ -220,7 +220,7 @@ mod tests {
         // b1 died first with no contribution -> negative swing
         let b1 = analysis.players.iter().find(|p| p.steam_id == "b1").unwrap();
         assert_eq!(b1.opening_deaths, 1);
-        assert!(b1.round_swing_percent < -15.0);
+        assert!(b1.round_swing_percent < -12.0);
 
         // a3 defused the bomb -> strictly higher swing than non-defusing CT teammate a4,
         // and total swing across all 10 players is strictly zero-sum.
@@ -841,5 +841,119 @@ mod tests {
         // Strict zero-sum across all 10 players.
         let total_swing: f64 = analysis.players.iter().map(|p| p.round_swing_percent).sum();
         assert!(total_swing.abs() <= 0.1, "expected zero-sum swing, got {}", total_swing);
+    }
+
+    #[test]
+    fn hltv_3_0_assist_threshold_and_team_swing_conservation() {
+        // CT (Team A) wins 5v5 equal-buy round (p_start = 0.525 -> target team swing = +47.50% / -47.50%).
+        // - a2 deals 32 dmg to b1 (below HLTV 40-dmg threshold) and later dies -> NO KAST assist!
+        // - a3 deals 45 dmg to b2 (meets HLTV 40-dmg threshold) and later dies -> YES KAST assist!
+        // - a4 gets a flash-only assist (0 dmg) on b3 and later dies -> flash_assists == 1, NO KAST!
+        // - b4 gets a kill on a2 in a LOST round -> damped direct swing (< 10%).
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 5000,
+            duration_seconds: 50.0,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            damages: vec![
+                mk_dmg(1400, 10.0, "a2", "b1", Side::Ct, Side::T, 32, "m4a1", Hitgroup::Chest),
+                mk_dmg(1420, 10.3, "a1", "b1", Side::Ct, Side::T, 68, "m4a1", Hitgroup::Head),
+                mk_dmg(1600, 14.0, "a3", "b2", Side::Ct, Side::T, 45, "m4a1", Hitgroup::Chest),
+                mk_dmg(1620, 14.3, "a1", "b2", Side::Ct, Side::T, 55, "m4a1", Hitgroup::Head),
+                mk_dmg(1800, 18.0, "a1", "b3", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(2200, 24.0, "b4", "a2", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(2500, 29.0, "b4", "a3", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(2800, 34.0, "b5", "a4", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(3500, 44.0, "a1", "b4", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(3700, 47.0, "a1", "b5", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+            ],
+            kills: vec![
+                mk_kill(1420, 10.3, Some("a1"), "b1", Some(Side::Ct), Side::T, Some("a2"), false),
+                mk_kill(1620, 14.3, Some("a1"), "b2", Some(Side::Ct), Side::T, Some("a3"), false),
+                mk_kill(1800, 18.0, Some("a1"), "b3", Some(Side::Ct), Side::T, Some("a4"), true),
+                mk_kill(2200, 24.0, Some("b4"), "a2", Some(Side::T), Side::Ct, None, false),
+                mk_kill(2500, 29.0, Some("b4"), "a3", Some(Side::T), Side::Ct, None, false),
+                mk_kill(2800, 34.0, Some("b5"), "a4", Some(Side::T), Side::Ct, None, false),
+                mk_kill(3500, 44.0, Some("a1"), "b4", Some(Side::Ct), Side::T, None, false),
+                mk_kill(3700, 47.0, Some("a1"), "b5", Some(Side::Ct), Side::T, None, false),
+            ],
+            shots: vec![],
+            spotted_events: vec![],
+            flashes: vec![],
+            bomb_events: vec![],
+        };
+
+        let parsed = ParsedMatch {
+            filename: "hltv_assist_conservation.dem".into(),
+            map_name: "de_dust2".into(),
+            tickrate: 64.0,
+            duration_seconds: 50.0,
+            file_size_bytes: 512,
+            parse_time_ms: 1,
+            team_a_name: "FURIA".into(),
+            team_b_name: "NAVI".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let find = |id: &str| analysis.players.iter().find(|p| p.steam_id == id).unwrap();
+
+        // 32-dmg assist does NOT count under HLTV 3.0's 40-damage threshold.
+        assert_eq!(find("a2").assists, 0);
+        assert_eq!(find("a2").kast_percent, 0.0);
+
+        // 45-dmg assist counts for both assists and KAST.
+        assert_eq!(find("a3").assists, 1);
+        assert_eq!(find("a3").kast_percent, 100.0);
+
+        // Flash-only assist counts as flash_assist but NOT as KAST.
+        assert_eq!(find("a4").assists, 1);
+        assert_eq!(find("a4").flash_assists, 1);
+        assert_eq!(find("a4").kast_percent, 0.0);
+
+        // Lost-round kill by b4 is damped (< 8% direct swing).
+        let b4_kill = analysis.rounds[0]
+            .events
+            .iter()
+            .find(|e| e.actor_steam_id.as_deref() == Some("b4"))
+            .unwrap();
+        assert!(b4_kill.actor_swing_percent > 0.0 && b4_kill.actor_swing_percent < 8.0);
+
+        // Exact team conservation: CT sum == +(1 - p_start) * 100%, T sum == -(1 - p_start) * 100%, total == 0.00%.
+        let expected_team_swing = (1.0 - ct_win_prob(5, 5, false, 0.0)) * 100.0;
+        let ct_sum: f64 = analysis
+            .players
+            .iter()
+            .filter(|p| p.team == TeamId::A)
+            .map(|p| p.round_swing_percent)
+            .sum();
+        let t_sum: f64 = analysis
+            .players
+            .iter()
+            .filter(|p| p.team == TeamId::B)
+            .map(|p| p.round_swing_percent)
+            .sum();
+        assert!(
+            (ct_sum - expected_team_swing).abs() <= 0.1,
+            "expected CT sum ~+{:.2}%, got {}",
+            expected_team_swing,
+            ct_sum
+        );
+        assert!(
+            (t_sum + expected_team_swing).abs() <= 0.1,
+            "expected T sum ~-{:.2}%, got {}",
+            expected_team_swing,
+            t_sum
+        );
+        assert!((ct_sum + t_sum).abs() <= 0.1, "expected zero-sum, got {}", ct_sum + t_sum);
     }
 }
