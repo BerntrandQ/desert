@@ -21,9 +21,11 @@
 //! 2. **Economy adjustment**: Equipment disparity shifts win probability in
 //!    log-odds (logit) space so probabilities remain strictly within `(0, 1)`
 //!    and monotonicity with respect to player counts and bomb plant is
-//!    preserved across all economy levels. The maximum shift at `p = 0.50` is
-//!    approximately `±11.8%` (`±0.12`) at full `5v5` and tapers linearly as
-//!    players die and weapons are dropped/picked up.
+//!    preserved across all economy levels. Calibrated against CS2 pro economy
+//!    win rates and PGL Major Singapore 2026 Round Swing team totals: at `5v5`,
+//!    a full buy vs. full eco (`$25k` vs `$4k`) shifts to `~78%` win probability
+//!    and a full buy vs. force buy (`$25k` vs `$12k`) shifts to `~66%`, tapering
+//!    linearly as players die and weapons change hands.
 
 /// Pre-plant CT win probability lookup table indexed by `[ct_alive][t_alive]`.
 ///
@@ -54,8 +56,10 @@ const POST_PLANT_CT_PROB: [[f64; 6]; 6] = [
 ];
 
 /// Maximum logit shift from full economy advantage (`±1.0` ratio at `5v5`).
-/// `sigmoid(0.48) - 0.5 = 0.1177`, capping the swing smoothly within `±0.12`.
-const MAX_ECON_LOGIT_SHIFT: f64 = 0.48;
+/// Calibrated so a `$25k` full buy vs. `$4k` eco (`ratio = 0.724`) yields `~78%`
+/// win probability and a `$25k` vs. `$12k` force (`ratio = 0.351`) yields `~66%`,
+/// while strictly preserving player-count monotonicity across all alive states.
+const MAX_ECON_LOGIT_SHIFT: f64 = 1.70;
 
 /// Computes normalized CT vs T economy difference ratio in `[-1.0, 1.0]`.
 ///
@@ -208,10 +212,26 @@ mod tests {
         assert!((even - 0.515).abs() < 1e-6);
         assert!(ct_rich > even);
         assert!(t_rich < even);
-        assert!(ct_rich - even <= 0.125);
-        assert!(even - t_rich <= 0.125);
+        assert!(ct_rich - even <= 0.36);
+        assert!(even - t_rich <= 0.36);
 
-        // Economy influence tapers in late-round 1v1 compared to 5v5.
+        // Full buy ($25k) vs full eco ($4k) should sit around 75%–82% win probability.
+        let full_vs_eco = ct_win_prob(5, 5, false, compute_econ_diff_ratio(25_000, 4_000));
+        assert!(
+            (0.75..=0.82).contains(&full_vs_eco),
+            "full buy vs eco was {:.4}",
+            full_vs_eco
+        );
+
+        // Full buy ($25k) vs force buy ($12k) should sit around 62%–70%.
+        let full_vs_force = ct_win_prob(5, 5, false, compute_econ_diff_ratio(25_000, 12_000));
+        assert!(
+            (0.62..=0.70).contains(&full_vs_force),
+            "full buy vs force was {:.4}",
+            full_vs_force
+        );
+
+        // Economy influence tapers substantially in late-round 1v1 compared to 5v5.
         let shift_5v5 = ct_win_prob(5, 5, false, 1.0) - ct_win_prob(5, 5, false, 0.0);
         let shift_1v1 = ct_win_prob(1, 1, false, 1.0) - ct_win_prob(1, 1, false, 0.0);
         assert!(shift_5v5 > shift_1v1 * 3.0);

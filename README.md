@@ -44,7 +44,7 @@ New matches are deduplicated by SHA-256 and pushed live to open browser tabs ove
 ## How Rating & Round Swing Work
 
 - **Round Swing**: At each kill, bomb plant, defuse, or round resolution, Desert estimates win probability from alive counts, bomb state, and economy. Changes are strictly zero-sum across teams (assisted kills split 75/25).
-- **Composite Rating**: Six sub-ratings normalized to `1.00` against CS2 MR12 LAN baselines — Round Swing (`25%`), Damage (`24%`), Kills (`23%`), KAST (`10%`), Survival (`10%`), and Multi-Kills (`8%`).
+- **Composite Rating**: Six sub-ratings normalized to `1.00` against CS2 MR12 baselines and calibrated on 90 PGL Major Singapore 2026 HLTV lines — Damage (`32%`), Round Swing (`24%`), Kills (`18%`), KAST (`10%`), Survival (`8%`), and Multi-Kills (`8%`).
 
 ## Project Layout
 
