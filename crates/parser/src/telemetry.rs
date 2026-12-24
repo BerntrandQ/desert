@@ -266,7 +266,7 @@ fn side_from_team_num(team: i64) -> Option<Side> {
     }
 }
 
-/// Return `true` if `tick` should emit a ~4 Hz 2D replay frame for `round`.
+/// Return `true` if `tick` should emit an 8 Hz 2D replay frame for `round`.
 #[inline]
 pub(crate) fn is_replay_sample_tick(
     round: &CompetitiveRound,
@@ -288,8 +288,8 @@ pub(crate) fn is_replay_sample_tick(
 }
 
 /// Extract freeze-end equipment snapshots, shooter velocities at `weapon_fire` ticks,
-/// enemy spotted rising edges, and ~4 Hz 2D replay player samples in a single parallel
-/// property-filtered entity pass.
+/// enemy spotted rising edges, and 8 Hz (+ exact kill/bomb key-tick) 2D replay player
+/// samples in a single parallel property-filtered entity pass.
 ///
 /// Only `CCSPlayerPawn` and `CCSPlayerController` scalar fields are decoded; all weapon
 /// classes, grenade entities, and unrelated pawn properties are skipped by wire length
@@ -298,6 +298,7 @@ pub(crate) fn extract_tick_telemetry(
     parser: &Parser,
     comp_rounds: &[CompetitiveRound],
     shot_ticks: &HashSet<i32>,
+    key_ticks: &HashSet<i32>,
     tickrate: f64,
 ) -> TickTelemetry {
     let freeze_ticks: HashSet<i32> = comp_rounds.iter().map(|r| r.freeze_end_tick).collect();
@@ -306,7 +307,7 @@ pub(crate) fn extract_tick_telemetry(
     } else {
         64.0
     };
-    let sample_step = (safe_tickrate / 4.0).round().max(1.0) as i32;
+    let sample_step = (safe_tickrate / 8.0).round().max(1.0) as i32;
     let post_round_ticks = (3.0 * safe_tickrate) as i32;
 
     let class_filter: HashSet<&str> = HashSet::from([PLAYER_PAWN_CLASS, PLAYER_CONTROLLER_CLASS]);
@@ -463,7 +464,13 @@ pub(crate) fn extract_tick_telemetry(
                 let is_freeze = freeze_ticks.contains(&tick);
                 let is_shot = shot_ticks.contains(&tick);
                 let is_replay = live_round_idx.is_some_and(|idx| {
-                    is_replay_sample_tick(&comp_rounds[idx], tick, sample_step, post_round_ticks)
+                    key_ticks.contains(&tick)
+                        || is_replay_sample_tick(
+                            &comp_rounds[idx],
+                            tick,
+                            sample_step,
+                            post_round_ticks,
+                        )
                 });
                 if !is_freeze && !is_shot && !is_replay {
                     return;

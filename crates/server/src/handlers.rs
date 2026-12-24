@@ -655,3 +655,39 @@ pub async fn embedded_replay_js() -> impl IntoResponse {
         EMBEDDED_REPLAY_JS,
     )
 }
+
+/// Embedded fallback for `GET /maps/{name}` serving optimized official CS2 radar WebPs.
+pub async fn embedded_map_radar(Path(name): Path<String>) -> Response {
+    let bytes: Option<&'static [u8]> = match name.as_str() {
+        "de_mirage.webp" => Some(include_bytes!("../../../web/maps/de_mirage.webp")),
+        "de_dust2.webp" => Some(include_bytes!("../../../web/maps/de_dust2.webp")),
+        "de_inferno.webp" => Some(include_bytes!("../../../web/maps/de_inferno.webp")),
+        "de_nuke.webp" => Some(include_bytes!("../../../web/maps/de_nuke.webp")),
+        "de_nuke_lower.webp" => Some(include_bytes!("../../../web/maps/de_nuke_lower.webp")),
+        "de_ancient.webp" => Some(include_bytes!("../../../web/maps/de_ancient.webp")),
+        "de_anubis.webp" => Some(include_bytes!("../../../web/maps/de_anubis.webp")),
+        "de_overpass.webp" => Some(include_bytes!("../../../web/maps/de_overpass.webp")),
+        "de_vertigo.webp" => Some(include_bytes!("../../../web/maps/de_vertigo.webp")),
+        "de_vertigo_lower.webp" => Some(include_bytes!("../../../web/maps/de_vertigo_lower.webp")),
+        "de_train.webp" => Some(include_bytes!("../../../web/maps/de_train.webp")),
+        "de_train_lower.webp" => Some(include_bytes!("../../../web/maps/de_train_lower.webp")),
+        "cs_office.webp" => Some(include_bytes!("../../../web/maps/cs_office.webp")),
+        _ => None,
+    };
+
+    match bytes {
+        Some(data) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("image/webp")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                ),
+            ],
+            data,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}

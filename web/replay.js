@@ -15,27 +15,94 @@
 
   const MAP_SIZE = 1024;
   const C4_TIMER_SECONDS = 40.0;
-  const KILL_TRAIL_DURATION = 2.5;
-  const KILL_FEED_DURATION = 5.0;
+  const KILL_TRAIL_DURATION = 1.9;
+  const KILL_IMPACT_DURATION = 0.65;
+  const KILL_FEED_DURATION = 5.5;
 
   // ==========================================================================
   // 1. Official CS2 1024x1024 Radar Overview Coordinate Transforms
+  //    (Matched directly against Valve resource/overviews/<map>.txt)
   //    px = (x - pos_x) / scale
   //    py = (pos_y - y) / scale
   // ==========================================================================
 
   const MAP_TRANSFORMS = {
-    de_mirage: { posX: -3230, posY: 1713, scale: 5.0, label: 'Mirage' },
-    de_dust2: { posX: -2476, posY: 3239, scale: 4.4, label: 'Dust II' },
-    de_inferno: { posX: -2087, posY: 3870, scale: 4.9, label: 'Inferno' },
-    de_nuke: { posX: -3453, posY: 2887, scale: 7.0, label: 'Nuke', lowerZ: -495 },
-    de_ancient: { posX: -2953, posY: 2164, scale: 5.0, label: 'Ancient' },
-    de_anubis: { posX: -2796, posY: 3328, scale: 5.22, label: 'Anubis' },
-    de_overpass: { posX: -4831, posY: 1781, scale: 5.2, label: 'Overpass' },
-    de_vertigo: { posX: -3168, posY: 1762, scale: 4.0, label: 'Vertigo', lowerZ: 11700 },
-    de_train: { posX: -2308, posY: 2078, scale: 4.082077, label: 'Train' },
-    cs_office: { posX: -1838, posY: 1858, scale: 4.1, label: 'Office' },
+    de_mirage: {
+      posX: -3230, posY: 1713, scale: 5.0, label: 'Mirage',
+      bombA: [0.54, 0.76], bombB: [0.23, 0.28],
+    },
+    de_dust2: {
+      posX: -2476, posY: 3239, scale: 4.4, label: 'Dust II',
+      bombA: [0.80, 0.16], bombB: [0.21, 0.12],
+    },
+    de_inferno: {
+      posX: -2087, posY: 3870, scale: 4.9, label: 'Inferno',
+      bombA: [0.81, 0.69], bombB: [0.49, 0.22],
+    },
+    de_nuke: {
+      posX: -3453, posY: 2887, scale: 7.0, label: 'Nuke',
+      lowerZ: -495, hasLower: true,
+      bombA: [0.58, 0.48], bombB: [0.58, 0.58],
+    },
+    de_ancient: {
+      posX: -2953, posY: 2164, scale: 5.0, label: 'Ancient',
+      bombA: [0.31, 0.25], bombB: [0.80, 0.40],
+    },
+    de_anubis: {
+      posX: -2796, posY: 3328, scale: 5.22, label: 'Anubis',
+      bombA: [0.76, 0.43], bombB: [0.34, 0.56],
+    },
+    de_overpass: {
+      posX: -4831, posY: 1781, scale: 5.2, label: 'Overpass',
+      bombA: [0.55, 0.23], bombB: [0.70, 0.31],
+    },
+    de_vertigo: {
+      posX: -3168, posY: 1762, scale: 4.0, label: 'Vertigo',
+      lowerZ: 11700, hasLower: true,
+      bombA: [0.705, 0.585], bombB: [0.222, 0.223],
+    },
+    de_train: {
+      posX: -2308, posY: 2078, scale: 4.082077, label: 'Train',
+      lowerZ: -50, hasLower: true,
+      bombA: [0.63, 0.49], bombB: [0.52, 0.76],
+    },
+    cs_office: {
+      posX: -1838, posY: 1858, scale: 4.1, label: 'Office',
+    },
   };
+
+  // In-memory cache of official CS2 WebP radar backgrounds (`/maps/<key>.webp`).
+  const RADAR_IMAGE_CACHE = new Map();
+
+  function requestRadarImage(assetKey, onReady) {
+    if (!assetKey) return null;
+    const existing = RADAR_IMAGE_CACHE.get(assetKey);
+    if (existing) {
+      if (existing.status === 'loaded') return existing.img;
+      if (existing.status === 'loading' && onReady) existing.listeners.add(onReady);
+      return null;
+    }
+
+    const entry = {
+      img: new Image(),
+      status: 'loading',
+      listeners: new Set(onReady ? [onReady] : []),
+    };
+    RADAR_IMAGE_CACHE.set(assetKey, entry);
+
+    entry.img.decoding = 'async';
+    entry.img.onload = () => {
+      entry.status = 'loaded';
+      for (const fn of entry.listeners) fn();
+      entry.listeners.clear();
+    };
+    entry.img.onerror = () => {
+      entry.status = 'error';
+      entry.listeners.clear();
+    };
+    entry.img.src = `/maps/${assetKey}.webp`;
+    return null;
+  }
 
   // ==========================================================================
   // 2. Crisp Vector Tactical Map Layouts (1024x1024 Overview Space)
@@ -549,12 +616,70 @@
     return `${m}:${String(r).padStart(2, '0')}`;
   }
 
+  const WEAPON_DISPLAY_NAMES = {
+    ak47: 'AK-47',
+    m4a1_silencer: 'M4A1-S',
+    m4a1: 'M4A4',
+    awp: 'AWP',
+    usp_silencer: 'USP-S',
+    hkp2000: 'P2000',
+    glock: 'Glock-18',
+    deagle: 'Deagle',
+    revolver: 'R8',
+    p250: 'P250',
+    tec9: 'Tec-9',
+    fiveseven: 'Five-SeveN',
+    cz75a: 'CZ75',
+    elite: 'Dualies',
+    galilar: 'Galil',
+    famas: 'FAMAS',
+    sg556: 'SG 553',
+    aug: 'AUG',
+    ssg08: 'SSG 08',
+    g3sg1: 'G3SG1',
+    scar20: 'SCAR-20',
+    mp9: 'MP9',
+    mac10: 'MAC-10',
+    mp7: 'MP7',
+    mp5sd: 'MP5-SD',
+    ump45: 'UMP-45',
+    p90: 'P90',
+    bizon: 'PP-Bizon',
+    xm1014: 'XM1014',
+    mag7: 'MAG-7',
+    nova: 'Nova',
+    sawedoff: 'Sawed-Off',
+    m249: 'M249',
+    negev: 'Negev',
+    hegrenade: 'HE',
+    molotov: 'Molotov',
+    incgrenade: 'Incendiary',
+    inferno: 'Fire',
+    flashbang: 'Flash',
+    smokegrenade: 'Smoke',
+    decoy: 'Decoy',
+    taser: 'Zeus',
+    planted_c4: 'C4',
+    c4: 'C4',
+  };
+
   function fmtWeaponShort(weapon) {
     if (!weapon) return '';
-    return String(weapon)
-      .replace(/^weapon_/i, '')
-      .replace(/_/g, ' ')
-      .trim();
+    const key = String(weapon)
+      .trim()
+      .toLowerCase()
+      .replace(/^weapon_/, '');
+    if (WEAPON_DISPLAY_NAMES[key]) return WEAPON_DISPLAY_NAMES[key];
+    if (key.includes('knife') || key.includes('bayonet')) return 'Knife';
+    return key.replace(/_/g, ' ').toUpperCase();
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   function truncateName(name, maxLen) {
@@ -692,6 +817,9 @@
           mapKey: key,
           label: official.label,
           lowerZ: typeof official.lowerZ === 'number' ? official.lowerZ : null,
+          hasLower: Boolean(official.hasLower),
+          bombA: official.bombA || null,
+          bombB: official.bombB || null,
           layout,
           toMap(x, y) {
             return {
@@ -753,6 +881,9 @@
       mapKey: key || 'custom',
       label: mapName || 'Custom Map',
       lowerZ: null,
+      hasLower: false,
+      bombA: null,
+      bombB: null,
       layout: null,
       toMap(x, y) {
         return {
@@ -780,6 +911,8 @@
       body: document.getElementById('replay-body'),
       canvasWrap: document.getElementById('replay-canvas-wrap'),
       canvas: document.getElementById('replay-canvas'),
+      killfeed: document.getElementById('replay-killfeed'),
+      levelToggle: document.getElementById('replay-level-toggle'),
       spotlightBar: document.getElementById('replay-spotlight-bar'),
       spotlightLabel: document.getElementById('replay-spotlight-label'),
       spotlightClear: document.getElementById('replay-spotlight-clear'),
@@ -804,6 +937,8 @@
     }
 
     const ctx = els.canvas.getContext('2d');
+    const bgCacheCanvas = document.createElement('canvas');
+    const bgCacheCtx = bgCacheCanvas.getContext('2d');
     let palette = readThemePalette();
 
     const viewer = {
@@ -812,6 +947,7 @@
       replay: null,
       duration: 0,
       projector: null,
+      mapLevel: 'upper', // 'upper' | 'lower' for Nuke / Vertigo / Train
       frames: [],
       frameMaps: [], // array of Map<playerIdx, tuple> for O(1) lookup per frame
       players: [],
@@ -825,6 +961,7 @@
       speed: 1,
       rafId: null,
       lastRafMs: 0,
+      lastBracketIdx: 0,
 
       layers: {
         names: true,
@@ -839,6 +976,8 @@
       lastAliveKey: '',
       lastPhaseKey: '',
       lastClockText: '',
+      lastKillfeedKey: '',
+      bgCacheKey: '',
 
       canvasCssW: 0,
       canvasCssH: 0,
@@ -846,7 +985,7 @@
     };
 
     // ------------------------------------------------------------------------
-    // Sizing & HiDPI management
+    // Sizing & HiDPI management (never called inside 60fps rAF to avoid reflow)
     // ------------------------------------------------------------------------
 
     function syncCanvasSize() {
@@ -861,8 +1000,13 @@
         viewer.canvasCssW = w;
         viewer.canvasCssH = h;
         viewer.dpr = dpr;
-        els.canvas.width = Math.round(w * dpr);
-        els.canvas.height = Math.round(h * dpr);
+        const pw = Math.round(w * dpr);
+        const ph = Math.round(h * dpr);
+        els.canvas.width = pw;
+        els.canvas.height = ph;
+        bgCacheCanvas.width = pw;
+        bgCacheCanvas.height = ph;
+        viewer.bgCacheKey = '';
         return true;
       }
       return false;
@@ -878,7 +1022,7 @@
     }
 
     // ------------------------------------------------------------------------
-    // Frame Interpolation & State Sampling
+    // Frame Interpolation & State Sampling (O(1) sequential fast-path)
     // ------------------------------------------------------------------------
 
     function findFrameBracket(t) {
@@ -886,14 +1030,29 @@
       const n = frames.length;
       if (n === 0) return null;
       if (n === 1 || t <= frames[0].t) {
+        viewer.lastBracketIdx = 0;
         return { i0: 0, i1: 0, alpha: 0 };
       }
       if (t >= frames[n - 1].t) {
+        viewer.lastBracketIdx = n - 1;
         return { i0: n - 1, i1: n - 1, alpha: 0 };
       }
 
-      // Binary search for largest i0 where frames[i0].t <= t
-      let lo = 0;
+      // Fast-path: advance sequentially from last bracket during normal playback.
+      let lo = clamp(viewer.lastBracketIdx, 0, n - 2);
+      if (frames[lo].t <= t && t <= frames[lo + 1].t) {
+        const span = frames[lo + 1].t - frames[lo].t;
+        return { i0: lo, i1: lo + 1, alpha: span > 1e-6 ? clamp((t - frames[lo].t) / span, 0, 1) : 0 };
+      }
+      if (lo + 2 < n && frames[lo + 1].t <= t && t <= frames[lo + 2].t) {
+        lo += 1;
+        viewer.lastBracketIdx = lo;
+        const span = frames[lo + 1].t - frames[lo].t;
+        return { i0: lo, i1: lo + 1, alpha: span > 1e-6 ? clamp((t - frames[lo].t) / span, 0, 1) : 0 };
+      }
+
+      // Fallback binary search on scrub/seek
+      lo = 0;
       let hi = n - 1;
       while (lo + 1 < hi) {
         const mid = (lo + hi) >> 1;
@@ -903,6 +1062,7 @@
           hi = mid;
         }
       }
+      viewer.lastBracketIdx = lo;
       const f0 = frames[lo];
       const f1 = frames[hi];
       const span = f1.t - f0.t;
@@ -1077,135 +1237,179 @@
       return { w, h, size, ox, oy, scale: size / MAP_SIZE };
     }
 
-    function drawMapBackground(vp) {
+    function getRadarAssetKey() {
+      const proj = viewer.projector;
+      if (!proj || proj.mode !== 'official' || !proj.mapKey) return null;
+      if (proj.hasLower && viewer.mapLevel === 'lower') {
+        return `${proj.mapKey}_lower`;
+      }
+      return proj.mapKey;
+    }
+
+    function ensureBackgroundCache(vp) {
+      const assetKey = getRadarAssetKey();
+      const radarImg = assetKey
+        ? requestRadarImage(assetKey, () => {
+            viewer.bgCacheKey = '';
+            renderFrame();
+          })
+        : null;
+      const imgReady = radarImg ? 'img' : 'vec';
+      const cacheKey = `${assetKey || 'custom'}|${imgReady}|${palette.isDark ? 1 : 0}|${vp.w}|${vp.h}|${viewer.dpr}`;
+      if (viewer.bgCacheKey === cacheKey) return;
+      viewer.bgCacheKey = cacheKey;
+
+      const bctx = bgCacheCtx;
+      bctx.save();
+      bctx.setTransform(viewer.dpr, 0, 0, viewer.dpr, 0, 0);
+
       // Full canvas background
-      ctx.fillStyle = palette.canvasBg;
-      ctx.fillRect(0, 0, vp.w, vp.h);
+      bctx.fillStyle = palette.canvasBg;
+      bctx.fillRect(0, 0, vp.w, vp.h);
 
       // Subtle framed radar viewport
-      ctx.save();
-      drawRoundedRect(ctx, vp.ox, vp.oy, vp.size, vp.size, 8);
-      ctx.fillStyle = palette.viewportBg;
-      ctx.fill();
-      ctx.strokeStyle = palette.viewportBorder;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.clip();
+      bctx.save();
+      drawRoundedRect(bctx, vp.ox, vp.oy, vp.size, vp.size, 10);
+      bctx.fillStyle = palette.viewportBg;
+      bctx.fill();
+      bctx.strokeStyle = palette.viewportBorder;
+      bctx.lineWidth = 1;
+      bctx.stroke();
+      bctx.clip();
 
-      // Subtle tactical grid inside 1024x1024 radar space
+      // Subtle tactical grid behind the radar
       const gridCells = 8;
       const step = vp.size / gridCells;
-      ctx.beginPath();
+      bctx.beginPath();
       for (let i = 1; i < gridCells; i += 1) {
         const gx = vp.ox + i * step;
         const gy = vp.oy + i * step;
-        ctx.moveTo(gx, vp.oy);
-        ctx.lineTo(gx, vp.oy + vp.size);
-        ctx.moveTo(vp.ox, gy);
-        ctx.lineTo(vp.ox + vp.size, gy);
+        bctx.moveTo(gx, vp.oy);
+        bctx.lineTo(gx, vp.oy + vp.size);
+        bctx.moveTo(vp.ox, gy);
+        bctx.lineTo(vp.ox + vp.size, gy);
       }
-      ctx.strokeStyle = palette.gridLine;
-      ctx.lineWidth = 1;
-      ctx.stroke();
+      bctx.strokeStyle = palette.gridLine;
+      bctx.lineWidth = 1;
+      bctx.stroke();
 
-      const layout = viewer.projector?.layout;
-      if (layout) {
-        ctx.save();
-        ctx.translate(vp.ox, vp.oy);
-        ctx.scale(vp.scale, vp.scale);
-
-        // 1) Playable floor silhouette (outer stroke pass first, then clean merged fill pass)
-        ctx.fillStyle = palette.floorStroke;
-        for (const f of layout.floors) {
-          drawRoundedRect(ctx, f[0] - 4, f[1] - 4, f[2] + 8, f[3] + 8, 12);
-          ctx.fill();
+      const proj = viewer.projector;
+      if (radarImg) {
+        // Draw official pixel-accurate CS2 radar overview (transparent background blends cleanly)
+        bctx.save();
+        bctx.imageSmoothingEnabled = true;
+        bctx.imageSmoothingQuality = 'high';
+        if (palette.isDark) {
+          bctx.filter = 'brightness(0.94) contrast(1.08) saturate(0.92)';
+        } else {
+          bctx.filter = 'brightness(1.04) contrast(1.06) saturate(0.95)';
         }
-        ctx.fillStyle = palette.floorFill;
+        bctx.drawImage(radarImg, vp.ox, vp.oy, vp.size, vp.size);
+        bctx.filter = 'none';
+
+        // Crisp subtle A / B bombsite badges at exact official overview coordinates
+        const drawSiteBadge = (coords, letter) => {
+          if (!coords) return;
+          const sx = vp.ox + coords[0] * vp.size;
+          const sy = vp.oy + coords[1] * vp.size;
+          bctx.save();
+          bctx.beginPath();
+          bctx.arc(sx, sy, 12, 0, Math.PI * 2);
+          bctx.fillStyle = palette.isDark ? 'rgba(15, 20, 28, 0.72)' : 'rgba(255, 255, 255, 0.82)';
+          bctx.fill();
+          bctx.strokeStyle = palette.siteStroke;
+          bctx.lineWidth = 1.5;
+          bctx.stroke();
+          bctx.font = '800 11px "Plus Jakarta Sans", sans-serif';
+          bctx.fillStyle = palette.siteText;
+          bctx.textAlign = 'center';
+          bctx.textBaseline = 'middle';
+          bctx.fillText(letter, sx, sy + 0.5);
+          bctx.restore();
+        };
+        drawSiteBadge(proj?.bombA, 'A');
+        drawSiteBadge(proj?.bombB, 'B');
+        bctx.restore();
+      } else if (proj?.layout) {
+        const layout = proj.layout;
+        bctx.save();
+        bctx.translate(vp.ox, vp.oy);
+        bctx.scale(vp.scale, vp.scale);
+
+        bctx.fillStyle = palette.floorStroke;
         for (const f of layout.floors) {
-          drawRoundedRect(ctx, f[0], f[1], f[2], f[3], 9);
-          ctx.fill();
+          drawRoundedRect(bctx, f[0] - 4, f[1] - 4, f[2] + 8, f[3] + 8, 12);
+          bctx.fill();
+        }
+        bctx.fillStyle = palette.floorFill;
+        for (const f of layout.floors) {
+          drawRoundedRect(bctx, f[0], f[1], f[2], f[3], 9);
+          bctx.fill();
         }
 
-        // 2) Cover / Obstacles
         if (layout.obstacles) {
-          ctx.fillStyle = palette.obstacleFill;
-          ctx.strokeStyle = palette.obstacleStroke;
-          ctx.lineWidth = 2;
+          bctx.fillStyle = palette.obstacleFill;
+          bctx.strokeStyle = palette.obstacleStroke;
+          bctx.lineWidth = 2;
           for (const ob of layout.obstacles) {
-            drawRoundedRect(ctx, ob[0], ob[1], ob[2], ob[3], 4);
-            ctx.fill();
-            ctx.stroke();
+            drawRoundedRect(bctx, ob[0], ob[1], ob[2], ob[3], 4);
+            bctx.fill();
+            bctx.stroke();
           }
         }
 
-        // 3) Spawn zone rings
-        if (layout.spawns) {
-          for (const sp of layout.spawns) {
-            ctx.beginPath();
-            ctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2);
-            ctx.fillStyle = sp.side === 'CT' ? palette.ctSoft : palette.tSoft;
-            ctx.fill();
-            ctx.setLineDash([6, 5]);
-            ctx.strokeStyle = sp.side === 'CT' ? palette.ct : palette.t;
-            ctx.globalAlpha = 0.45;
-            ctx.lineWidth = 2.2;
-            ctx.stroke();
-            ctx.setLineDash([]);
-            ctx.globalAlpha = 1;
-          }
-        }
-
-        // 4) Bombsite A & B dashed highlight zones
         if (layout.sites) {
           for (const site of layout.sites) {
-            drawRoundedRect(ctx, site.x, site.y, site.w, site.h, 8);
-            ctx.fillStyle = palette.siteFill;
-            ctx.fill();
-            ctx.setLineDash([8, 6]);
-            ctx.strokeStyle = palette.siteStroke;
-            ctx.lineWidth = 2.6;
-            ctx.stroke();
-            ctx.setLineDash([]);
-
-            // Corner site letter badge
-            ctx.font = '800 22px "Plus Jakarta Sans", sans-serif';
-            ctx.fillStyle = palette.siteText;
-            ctx.textAlign = 'left';
-            ctx.textBaseline = 'top';
-            ctx.fillText(site.name, site.x + 8, site.y + 6);
+            drawRoundedRect(bctx, site.x, site.y, site.w, site.h, 8);
+            bctx.fillStyle = palette.siteFill;
+            bctx.fill();
+            bctx.setLineDash([8, 6]);
+            bctx.strokeStyle = palette.siteStroke;
+            bctx.lineWidth = 2.6;
+            bctx.stroke();
+            bctx.setLineDash([]);
+            bctx.font = '800 22px "Plus Jakarta Sans", sans-serif';
+            bctx.fillStyle = palette.siteText;
+            bctx.textAlign = 'left';
+            bctx.textBaseline = 'top';
+            bctx.fillText(site.name, site.x + 8, site.y + 6);
           }
         }
 
-        // 5) Subtle callout labels
         if (layout.labels) {
-          ctx.font = '700 17px "JetBrains Mono", monospace';
-          ctx.fillStyle = palette.calloutText;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
+          bctx.font = '700 17px "JetBrains Mono", monospace';
+          bctx.fillStyle = palette.calloutText;
+          bctx.textAlign = 'center';
+          bctx.textBaseline = 'middle';
           for (const lbl of layout.labels) {
-            ctx.fillText(lbl.text, lbl.x, lbl.y);
+            bctx.fillText(lbl.text, lbl.x, lbl.y);
           }
         }
 
-        ctx.restore();
+        bctx.restore();
       } else {
-        // Auto-fit fallback framing for unknown/custom maps
-        ctx.save();
-        ctx.strokeStyle = palette.floorStroke;
-        ctx.setLineDash([6, 6]);
-        ctx.lineWidth = 1.2;
+        bctx.save();
+        bctx.strokeStyle = palette.floorStroke;
+        bctx.setLineDash([6, 6]);
+        bctx.lineWidth = 1.2;
         const inset = vp.size * 0.1;
-        drawRoundedRect(ctx, vp.ox + inset, vp.oy + inset, vp.size - inset * 2, vp.size - inset * 2, 10);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.font = '600 11px "JetBrains Mono", monospace';
-        ctx.fillStyle = palette.calloutText;
-        ctx.textAlign = 'center';
-        ctx.fillText('AUTO-FIT TACTICAL RADAR', vp.ox + vp.size * 0.5, vp.oy + vp.size - 16);
-        ctx.restore();
+        drawRoundedRect(bctx, vp.ox + inset, vp.oy + inset, vp.size - inset * 2, vp.size - inset * 2, 10);
+        bctx.stroke();
+        bctx.setLineDash([]);
+        bctx.font = '600 11px "JetBrains Mono", monospace';
+        bctx.fillStyle = palette.calloutText;
+        bctx.textAlign = 'center';
+        bctx.fillText('AUTO-FIT TACTICAL RADAR', vp.ox + vp.size * 0.5, vp.oy + vp.size - 16);
+        bctx.restore();
       }
 
-      ctx.restore();
+      bctx.restore();
+      bctx.restore();
+    }
+
+    function drawMapBackground(vp) {
+      ensureBackgroundCache(vp);
+      ctx.drawImage(bgCacheCanvas, 0, 0, vp.w, vp.h);
     }
 
     function mapToCanvas(vp, worldX, worldY) {
@@ -1336,24 +1540,49 @@
         const victim = viewer.players[k.victimIdx];
         const attacker = typeof k.attackerIdx === 'number' ? viewer.players[k.attackerIdx] : null;
         const vPt = mapToCanvas(vp, k.vx, k.vy);
-
-        // 1) Faded × death marker for eliminated players (always subtle, slightly brighter when fresh)
         const vColor = victim?.side === 'CT' ? palette.ct : palette.t;
-        const xSize = Math.max(4, 6.2 * vp.scale);
+        const aColor = attacker?.side === 'CT' ? palette.ct : palette.t;
+
+        // 1) High-contrast dark-outlined × death marker so eliminated spots stay legible over radar textures
+        const xSize = Math.max(4.5, 6.8 * vp.scale);
         ctx.save();
-        ctx.globalAlpha = age < 1.2 ? 0.78 : 0.42;
-        ctx.strokeStyle = vColor;
-        ctx.lineWidth = 2;
+        ctx.globalAlpha = age < 1.5 ? 0.94 : 0.62;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(vPt.x - xSize, vPt.y - xSize);
         ctx.lineTo(vPt.x + xSize, vPt.y + xSize);
         ctx.moveTo(vPt.x + xSize, vPt.y - xSize);
         ctx.lineTo(vPt.x - xSize, vPt.y + xSize);
+        ctx.strokeStyle = 'rgba(10, 14, 20, 0.85)';
+        ctx.lineWidth = 4.2;
+        ctx.stroke();
+        ctx.strokeStyle = vColor;
+        ctx.lineWidth = 2.1;
         ctx.stroke();
         ctx.restore();
 
-        // 2) Directional kill trail for recent kills (last 2.5s)
+        // 2) Instant expanding impact shockwave ring at victim position (0..0.65s)
+        if (age <= KILL_IMPACT_DURATION) {
+          const p = clamp(age / KILL_IMPACT_DURATION, 0, 1);
+          const ringR = 7 + p * 22;
+          ctx.save();
+          ctx.globalAlpha = (1 - p) * 0.95;
+          ctx.beginPath();
+          ctx.arc(vPt.x, vPt.y, ringR, 0, Math.PI * 2);
+          ctx.strokeStyle = k.headshot ? palette.hsAccent : aColor;
+          ctx.lineWidth = k.headshot ? 2.8 : 2.2;
+          ctx.stroke();
+          if (k.headshot) {
+            ctx.beginPath();
+            ctx.arc(vPt.x, vPt.y, 4 + p * 12, 0, Math.PI * 2);
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // 3) High-contrast directional kill tracer line (recent 1.9s)
         if (
           viewer.layers.trails &&
           age <= KILL_TRAIL_DURATION &&
@@ -1362,47 +1591,42 @@
         ) {
           const aPt = mapToCanvas(vp, k.ax, k.ay);
           const fade = clamp(1 - age / KILL_TRAIL_DURATION, 0, 1);
-          const aColor = attacker?.side === 'CT' ? palette.ct : palette.t;
 
           ctx.save();
-          ctx.globalAlpha = fade * 0.9;
-          const grad = ctx.createLinearGradient(aPt.x, aPt.y, vPt.x, vPt.y);
-          grad.addColorStop(0, 'rgba(255,255,255,0.08)');
-          grad.addColorStop(0.25, aColor);
-          grad.addColorStop(1, k.headshot ? palette.hsAccent : aColor);
+          ctx.globalAlpha = fade * 0.94;
+          ctx.lineCap = 'round';
 
-          ctx.strokeStyle = grad;
-          ctx.lineWidth = k.headshot ? 2.4 : 1.8;
+          // Dark halo stroke underneath for effortless readability over real radar textures
           ctx.beginPath();
           ctx.moveTo(aPt.x, aPt.y);
           ctx.lineTo(vPt.x, vPt.y);
+          ctx.strokeStyle = 'rgba(10, 14, 20, 0.72)';
+          ctx.lineWidth = k.headshot ? 5.2 : 4.2;
           ctx.stroke();
 
-          // Directional arrowhead near victim
+          const grad = ctx.createLinearGradient(aPt.x, aPt.y, vPt.x, vPt.y);
+          grad.addColorStop(0, 'rgba(255,255,255,0.22)');
+          grad.addColorStop(0.2, aColor);
+          grad.addColorStop(1, k.headshot ? palette.hsAccent : aColor);
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = k.headshot ? 2.8 : 2.1;
+          ctx.stroke();
+
+          // Crisp arrowhead near victim
           const dx = vPt.x - aPt.x;
           const dy = vPt.y - aPt.y;
           const len = Math.hypot(dx, dy);
           if (len > 14) {
             const ang = Math.atan2(dy, dx);
-            const tipX = vPt.x - Math.cos(ang) * 7;
-            const tipY = vPt.y - Math.sin(ang) * 7;
+            const tipX = vPt.x - Math.cos(ang) * 7.5;
+            const tipY = vPt.y - Math.sin(ang) * 7.5;
             ctx.fillStyle = k.headshot ? palette.hsAccent : aColor;
             ctx.beginPath();
             ctx.moveTo(tipX, tipY);
-            ctx.lineTo(tipX - Math.cos(ang - 0.45) * 6.5, tipY - Math.sin(ang - 0.45) * 6.5);
-            ctx.lineTo(tipX - Math.cos(ang + 0.45) * 6.5, tipY - Math.sin(ang + 0.45) * 6.5);
+            ctx.lineTo(tipX - Math.cos(ang - 0.45) * 7.5, tipY - Math.sin(ang - 0.45) * 7.5);
+            ctx.lineTo(tipX - Math.cos(ang + 0.45) * 7.5, tipY - Math.sin(ang + 0.45) * 7.5);
             ctx.closePath();
             ctx.fill();
-          }
-
-          // Headshot crisp accent ring at victim point
-          if (k.headshot) {
-            const hsR = Math.max(7, (9 + (1 - fade) * 6) * vp.scale);
-            ctx.beginPath();
-            ctx.arc(vPt.x, vPt.y, hsR, 0, Math.PI * 2);
-            ctx.strokeStyle = palette.hsAccent;
-            ctx.lineWidth = 1.6;
-            ctx.stroke();
           }
 
           ctx.restore();
@@ -1669,11 +1893,17 @@
 
         // 5) Radial HP Ring around player dot
         const hpRatio = clamp(p.hp / 100, 0, 1);
-        const hpRingR = baseR + 2.4;
-        // Subtle ring track
+        const hpRingR = baseR + 2.6;
+        // High-contrast dark backdrop halo so player tokens pop over detailed radar textures
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, hpRingR + 1.5, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(10, 14, 20, 0.72)';
+        ctx.fill();
+
+        // Subtle HP ring track
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, hpRingR, 0, Math.PI * 2);
-        ctx.strokeStyle = palette.isDark ? 'rgba(255,255,255,0.14)' : 'rgba(22,29,38,0.12)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
         ctx.lineWidth = 2.1;
         ctx.stroke();
 
@@ -1685,7 +1915,7 @@
           ctx.arc(pt.x, pt.y, hpRingR, startAng, endAng);
           ctx.strokeStyle =
             p.hp <= 25 ? palette.bombRed : p.hp <= 55 ? '#f59e0b' : teamColor;
-          ctx.lineWidth = 2.2;
+          ctx.lineWidth = 2.3;
           ctx.lineCap = 'round';
           ctx.stroke();
         }
@@ -1699,11 +1929,21 @@
         ctx.lineWidth = 1.6;
         ctx.stroke();
 
-        // Subtle directional nose indicator on rim
-        const noseX = pt.x + Math.cos(canvasRad) * (baseR - 1.2);
-        const noseY = pt.y + Math.sin(canvasRad) * (baseR - 1.2);
+        // Crisp directional aiming triangle on front rim
+        const tipDist = baseR + 3.4;
+        const baseDist = baseR - 1.6;
+        const spread = 0.38;
         ctx.beginPath();
-        ctx.arc(noseX, noseY, 2.1, 0, Math.PI * 2);
+        ctx.moveTo(pt.x + Math.cos(canvasRad) * tipDist, pt.y + Math.sin(canvasRad) * tipDist);
+        ctx.lineTo(
+          pt.x + Math.cos(canvasRad - spread) * baseDist,
+          pt.y + Math.sin(canvasRad - spread) * baseDist
+        );
+        ctx.lineTo(
+          pt.x + Math.cos(canvasRad + spread) * baseDist,
+          pt.y + Math.sin(canvasRad + spread) * baseDist
+        );
+        ctx.closePath();
         ctx.fillStyle = '#ffffff';
         ctx.fill();
 
@@ -1829,64 +2069,77 @@
         ctx.fillText(bLabel, padX + 9, by + 11.5);
       }
 
-      // 2) Top-right compact live kill-feed (last 5 seconds)
-      const recentKills = viewer.kills.filter((k) => k.t <= t && t - k.t <= KILL_FEED_DURATION);
-      if (recentKills.length > 0) {
-        const visibleKills = recentKills.slice(-4);
-        let rowY = topY;
-        const rowH = 22;
-        const rowGap = 5;
+      ctx.restore();
+    }
 
-        for (const k of visibleKills) {
-          const age = t - k.t;
-          const fade = age > KILL_FEED_DURATION - 0.8 ? clamp((KILL_FEED_DURATION - age) / 0.8, 0, 1) : 1;
-          const attacker = typeof k.attackerIdx === 'number' ? viewer.players[k.attackerIdx] : null;
-          const victim = viewer.players[k.victimIdx];
-          const aName = attacker ? truncateName(attacker.name, 11) : 'World';
-          const vName = victim ? truncateName(victim.name, 11) : 'Player';
-          const wep = fmtWeaponShort(k.weapon);
-          const midText = wep ? (k.headshot ? `[${wep} · HS]` : `[${wep}]`) : k.headshot ? '[HS]' : '→';
+    const HS_ICON_SVG =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7"></circle><circle cx="12" cy="12" r="2" fill="currentColor"></circle><line x1="12" y1="2" x2="12" y2="5"></line><line x1="12" y1="19" x2="12" y2="22"></line><line x1="2" y1="12" x2="5" y2="12"></line><line x1="19" y1="12" x2="22" y2="12"></line></svg>';
 
-          ctx.font = '700 10.5px "Plus Jakarta Sans", sans-serif';
-          const aW = ctx.measureText(aName).width;
-          const vW = ctx.measureText(vName).width;
-          ctx.font = '500 9.5px "JetBrains Mono", monospace';
-          const mW = ctx.measureText(midText).width;
-
-          const totalW = aW + mW + vW + 26;
-          const rx = vp.w - totalW - 12;
-
-          ctx.globalAlpha = fade;
-          drawRoundedRect(ctx, rx, rowY, totalW, rowH, 5);
-          ctx.fillStyle = palette.hudBg;
-          ctx.fill();
-          ctx.strokeStyle = palette.hudBorder;
-          ctx.lineWidth = 1;
-          ctx.stroke();
-
-          let curX = rx + 8;
-          ctx.textBaseline = 'middle';
-          ctx.textAlign = 'left';
-
-          ctx.font = '700 10.5px "Plus Jakarta Sans", sans-serif';
-          ctx.fillStyle = attacker ? (attacker.side === 'CT' ? palette.ct : palette.t) : palette.hudMuted;
-          ctx.fillText(aName, curX, rowY + rowH / 2 + 0.5);
-          curX += aW + 5;
-
-          ctx.font = '500 9.5px "JetBrains Mono", monospace';
-          ctx.fillStyle = k.headshot ? palette.hsAccent : palette.hudMuted;
-          ctx.fillText(midText, curX, rowY + rowH / 2 + 0.5);
-          curX += mW + 5;
-
-          ctx.font = '700 10.5px "Plus Jakarta Sans", sans-serif';
-          ctx.fillStyle = victim?.side === 'CT' ? palette.ct : palette.t;
-          ctx.fillText(vName, curX, rowY + rowH / 2 + 0.5);
-
-          rowY += rowH + rowGap;
+    function updateKillfeedHud(t) {
+      if (!els.killfeed) return;
+      const active = [];
+      for (let i = 0; i < viewer.kills.length; i += 1) {
+        const k = viewer.kills[i];
+        if (k.t > t) break;
+        const age = t - k.t;
+        if (age <= KILL_FEED_DURATION) {
+          active.push({ k, idx: i, age });
         }
       }
 
-      ctx.restore();
+      if (active.length === 0) {
+        if (viewer.lastKillfeedKey !== '') {
+          viewer.lastKillfeedKey = '';
+          els.killfeed.innerHTML = '';
+        }
+        return;
+      }
+
+      const visible = active.slice(-5);
+      // Quantize freshness & fade bucket so DOM only updates on real visual changes
+      const key = visible
+        .map(({ idx, age }) => {
+          const fresh = age < 0.55 ? 1 : 0;
+          const fadeBucket =
+            age > KILL_FEED_DURATION - 0.8
+              ? Math.round(clamp((KILL_FEED_DURATION - age) / 0.8, 0, 1) * 10)
+              : 10;
+          return `${idx}:${fresh}:${fadeBucket}`;
+        })
+        .join('|');
+
+      if (viewer.lastKillfeedKey === key) return;
+      viewer.lastKillfeedKey = key;
+
+      els.killfeed.innerHTML = visible
+        .map(({ k, age }) => {
+          const attacker = typeof k.attackerIdx === 'number' ? viewer.players[k.attackerIdx] : null;
+          const victim = viewer.players[k.victimIdx];
+          const aSide = attacker ? attacker.side.toLowerCase() : 'world';
+          const vSide = victim?.side === 'CT' ? 'ct' : 't';
+          const aName = escapeHtml(attacker ? truncateName(attacker.name, 14) : 'World');
+          const vName = escapeHtml(victim ? truncateName(victim.name, 14) : 'Player');
+          const wep = escapeHtml(fmtWeaponShort(k.weapon) || 'Kill');
+          const freshCls = age < 0.55 ? ' fresh' : '';
+          const hsCls = k.headshot ? ' hs' : '';
+          const opacity =
+            age > KILL_FEED_DURATION - 0.8
+              ? clamp((KILL_FEED_DURATION - age) / 0.8, 0, 1).toFixed(2)
+              : '1';
+          const hsHtml = k.headshot
+            ? `<span class="kf-hs" title="Headshot">${HS_ICON_SVG}HS</span>`
+            : '';
+
+          return `
+            <div class="kf-row attacker-${aSide}${freshCls}${hsCls}" style="opacity:${opacity}">
+              <span class="kf-name ${aSide}">${aName}</span>
+              <span class="kf-weapon">${wep}</span>
+              ${hsHtml}
+              <span class="kf-name ${vSide}">${vName}</span>
+            </div>
+          `;
+        })
+        .join('');
     }
 
     // ------------------------------------------------------------------------
@@ -2089,8 +2342,9 @@
 
     function renderFrame() {
       if (!viewer.replay || !viewer.projector) return;
-      syncCanvasSize();
-      if (viewer.canvasCssW <= 0 || viewer.canvasCssH <= 0) return;
+      if (viewer.canvasCssW <= 0 || viewer.canvasCssH <= 0) {
+        if (!syncCanvasSize()) return;
+      }
 
       const t = viewer.currentTime;
       const sampledPlayers = samplePlayersAt(t);
@@ -2109,6 +2363,7 @@
 
       ctx.restore();
 
+      updateKillfeedHud(t);
       updateRosterHud(sampledPlayers, bomb);
       updateScrubberAndClock();
       onTimeUpdate(t, viewer.duration);
@@ -2151,6 +2406,7 @@
       if (!viewer.replay || viewer.frames.length === 0) return;
       if (viewer.currentTime >= viewer.duration - 0.05) {
         viewer.currentTime = 0;
+        viewer.lastBracketIdx = 0;
       }
       if (viewer.playing) return;
       viewer.playing = true;
@@ -2186,6 +2442,7 @@
     function restart() {
       if (!viewer.replay) return;
       viewer.currentTime = 0;
+      viewer.lastBracketIdx = 0;
       renderFrame();
       play();
     }
@@ -2201,6 +2458,19 @@
       }
     }
 
+    function setMapLevel(level) {
+      const next = level === 'lower' ? 'lower' : 'upper';
+      if (viewer.mapLevel === next) return;
+      viewer.mapLevel = next;
+      viewer.bgCacheKey = '';
+      if (els.levelToggle) {
+        els.levelToggle.querySelectorAll('.replay-level-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.level === next);
+        });
+      }
+      renderFrame();
+    }
+
     function toggleSpotlight(playerIdx) {
       if (viewer.spotlightIdx === playerIdx) {
         viewer.spotlightIdx = null;
@@ -2213,6 +2483,7 @@
 
     function refreshTheme() {
       palette = readThemePalette();
+      viewer.bgCacheKey = '';
       if (viewer.replay) {
         renderFrame();
       }
@@ -2233,9 +2504,14 @@
       viewer.mapName = mapName || '';
       viewer.roundNumber = round?.roundNumber ?? 1;
       viewer.spotlightIdx = null;
+      viewer.mapLevel = 'upper';
+      viewer.lastBracketIdx = 0;
       viewer.lastAliveKey = '';
       viewer.lastPhaseKey = '';
       viewer.lastClockText = '';
+      viewer.lastKillfeedKey = '';
+      viewer.bgCacheKey = '';
+      if (els.killfeed) els.killfeed.innerHTML = '';
       updateSpotlightBar();
 
       const replay = round?.replay || null;
@@ -2260,6 +2536,7 @@
         els.emptyState?.classList.remove('hidden');
         els.body?.classList.add('hidden');
         els.phaseBadge?.classList.add('hidden');
+        els.levelToggle?.classList.add('hidden');
         if (els.mapBadge) {
           els.mapBadge.textContent = mapName || '—';
         }
@@ -2317,6 +2594,12 @@
         const modeTag = viewer.projector.mode === 'autofit' ? ' · Auto-fit' : '';
         els.mapBadge.textContent = `${viewer.projector.label}${modeTag}`;
       }
+      if (els.levelToggle) {
+        els.levelToggle.classList.toggle('hidden', !viewer.projector.hasLower);
+        els.levelToggle.querySelectorAll('.replay-level-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.level === 'upper');
+        });
+      }
 
       buildRosterHud();
       renderEventTicks();
@@ -2331,6 +2614,11 @@
 
     els.playBtn?.addEventListener('click', togglePlay);
     els.restartBtn?.addEventListener('click', restart);
+    els.levelToggle?.addEventListener('click', (evt) => {
+      const btn = evt.target.closest('button[data-level]');
+      if (!btn) return;
+      setMapLevel(btn.dataset.level);
+    });
 
     els.scrubber?.addEventListener('input', (evt) => {
       pause();

@@ -345,10 +345,28 @@ pub fn parse_demo_bytes(bytes: &[u8], filename: &str) -> Result<ParsedMatch, Par
         }
     }
 
+    // Capture exact kill & bomb ticks (plus tick-1 before each kill so alive movement/aim
+    // snaps cleanly up to the exact elimination tick with zero frame-interval delay).
+    let mut key_ticks: HashSet<i32> =
+        HashSet::with_capacity((events.kills.len() * 2 + events.bomb.len()).min(2048));
+    for k in &events.kills {
+        if find_round_index(&comp_rounds, k.tick).is_some() {
+            key_ticks.insert(k.tick);
+            if k.tick > 0 {
+                key_ticks.insert(k.tick - 1);
+            }
+        }
+    }
+    for b in &events.bomb {
+        if find_round_index(&comp_rounds, b.tick).is_some() {
+            key_ticks.insert(b.tick);
+        }
+    }
+
     // Pass 2 (parallel property-filtered pass over CCSPlayerPawn + CCSPlayerController only):
     // extracts freeze-end buy values, per-shot horizontal velocity (counter-strafing),
-    // spotted rising-edge transitions (Time to Damage), and ~4 Hz 2D replay snapshots.
-    let telemetry = extract_tick_telemetry(&parser, &comp_rounds, &shot_ticks, tickrate);
+    // spotted rising-edge transitions (Time to Damage), and 8 Hz (+ key-tick) 2D replay snapshots.
+    let telemetry = extract_tick_telemetry(&parser, &comp_rounds, &shot_ticks, &key_ticks, tickrate);
 
     // Rare fallback: recover attacker SteamID via `userinfo` only if a non-world kill lost its pawn.
     let patched_kills = patch_unresolved_kill_attackers(&parser, &events.kills, &comp_rounds);

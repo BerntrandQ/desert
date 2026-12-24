@@ -302,6 +302,7 @@ pub fn build_router_with_store(config: &ServerConfig, store: MatchStore) -> Rout
             .route("/styles.css", get(handlers::embedded_styles))
             .route("/app.js", get(handlers::embedded_app_js))
             .route("/replay.js", get(handlers::embedded_replay_js))
+            .route("/maps/{name}", get(handlers::embedded_map_radar))
     };
 
     app.layer(SetResponseHeaderLayer::if_not_present(
@@ -895,6 +896,7 @@ mod tests {
         assert_eq!(res_js.status(), StatusCode::OK);
 
         let res_replay = disk_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/replay.js")
@@ -904,6 +906,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_replay.status(), StatusCode::OK);
+
+        let res_map_disk = disk_app
+            .oneshot(
+                Request::builder()
+                    .uri("/maps/de_mirage.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_map_disk.status(), StatusCode::OK);
+        let map_disk_bytes = read_body_bytes(res_map_disk).await;
+        assert!(map_disk_bytes.starts_with(b"RIFF"));
 
         // 2. Embedded fallback (when web_dir is None)
         let embedded_app = build_router(&ServerConfig {
@@ -920,6 +935,7 @@ mod tests {
         assert!(html_embedded.contains("<title>"));
 
         let res_embedded_replay = embedded_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/replay.js")
@@ -931,6 +947,35 @@ mod tests {
         assert_eq!(res_embedded_replay.status(), StatusCode::OK);
         let replay_body = String::from_utf8(read_body_bytes(res_embedded_replay).await).unwrap();
         assert!(replay_body.contains("DesertReplay"));
+
+        let res_map_emb = embedded_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/maps/de_mirage.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_map_emb.status(), StatusCode::OK);
+        assert_eq!(
+            res_map_emb.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        let map_emb_bytes = read_body_bytes(res_map_emb).await;
+        assert!(map_emb_bytes.starts_with(b"RIFF"));
+
+        let res_map_404 = embedded_app
+            .oneshot(
+                Request::builder()
+                    .uri("/maps/de_nonexistent.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_map_404.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

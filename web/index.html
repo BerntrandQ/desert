@@ -336,6 +336,11 @@
           <div class="replay-stage-col">
             <div id="replay-canvas-wrap" class="replay-canvas-wrap">
               <canvas id="replay-canvas" class="replay-canvas" aria-label="2D tactical round radar replay"></canvas>
+              <div id="replay-killfeed" class="replay-killfeed" aria-label="Live round killfeed"></div>
+              <div id="replay-level-toggle" class="replay-level-toggle hidden" role="group" aria-label="Map floor level">
+                <button class="replay-level-btn active" type="button" data-level="upper">Upper</button>
+                <button class="replay-level-btn" type="button" data-level="lower">Lower</button>
+              </div>
               <div id="replay-spotlight-bar" class="replay-spotlight-bar hidden">
                 <span id="replay-spotlight-label"></span>
                 <button id="replay-spotlight-clear" class="replay-spotlight-clear" type="button" aria-label="Clear player spotlight" title="Clear spotlight">×</button>
