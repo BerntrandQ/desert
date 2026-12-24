@@ -671,6 +671,7 @@ pub async fn embedded_map_radar(Path(name): Path<String>) -> Response {
         "de_vertigo_lower.webp" => Some(include_bytes!("../../../web/maps/de_vertigo_lower.webp")),
         "de_train.webp" => Some(include_bytes!("../../../web/maps/de_train.webp")),
         "de_train_lower.webp" => Some(include_bytes!("../../../web/maps/de_train_lower.webp")),
+        "de_cache.webp" => Some(include_bytes!("../../../web/maps/de_cache.webp")),
         "cs_office.webp" => Some(include_bytes!("../../../web/maps/cs_office.webp")),
         _ => None,
     };

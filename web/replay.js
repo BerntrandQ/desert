@@ -66,6 +66,10 @@
       lowerZ: -50, hasLower: true,
       bombA: [0.63, 0.49], bombB: [0.52, 0.76],
     },
+    de_cache: {
+      posX: -2000, posY: 3250, scale: 5.5, label: 'Cache',
+      bombA: [0.325, 0.26], bombB: [0.345, 0.79],
+    },
     cs_office: {
       posX: -1838, posY: 1858, scale: 4.1, label: 'Office',
     },

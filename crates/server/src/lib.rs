@@ -966,6 +966,23 @@ mod tests {
         let map_emb_bytes = read_body_bytes(res_map_emb).await;
         assert!(map_emb_bytes.starts_with(b"RIFF"));
 
+        let res_cache_emb = embedded_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/maps/de_cache.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_cache_emb.status(), StatusCode::OK);
+        assert_eq!(
+            res_cache_emb.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        assert!(read_body_bytes(res_cache_emb).await.starts_with(b"RIFF"));
+
         let res_map_404 = embedded_app
             .oneshot(
                 Request::builder()
