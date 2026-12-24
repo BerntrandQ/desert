@@ -183,7 +183,6 @@ const state = {
   sortDir: 'desc',
 
   // Aim Stats controls
-  aimGroupMode: 'teams', // 'teams' | 'combined'
   aimSearchQuery: '',
   aimSortKey: 'avgTimeToDamageMs',
   aimSortDir: 'asc',
@@ -217,6 +216,7 @@ const state = {
   aimById: new Map(),
   roundsByNum: new Map(),
   normalizedAimList: [],
+  matchAverages: null,
 
   // Cached interactive geometry for delegated hover handlers
   currentTimelineCoords: [],
@@ -273,7 +273,6 @@ function cacheDom() {
     'scoreboard-thead',
     'scoreboard-tbody',
     'aim-context',
-    'aim-group-toggle',
     'aim-search-input',
     'aim-thead',
     'aim-tbody',
@@ -897,6 +896,70 @@ function connectLiveEvents() {
   }
 }
 
+function computeMatchAverages(players) {
+  const n = players.length;
+  if (n === 0) {
+    return {
+      kpr: 0.64,
+      adr: 69.5,
+      survivalPct: 35.0,
+      kastPct: 70.5,
+      multiKills: 2.0,
+      swingPct: 0.0,
+      killsRating: 1.0,
+      damageRating: 1.0,
+      survivalRating: 1.0,
+      kastRating: 1.0,
+      multiKillRating: 1.0,
+      roundSwingRating: 1.0,
+    };
+  }
+
+  let sumKpr = 0;
+  let sumAdr = 0;
+  let sumSurv = 0;
+  let sumKast = 0;
+  let sumMk = 0;
+  let sumSwing = 0;
+  let sumKR = 0;
+  let sumDR = 0;
+  let sumSR = 0;
+  let sumKastR = 0;
+  let sumMkR = 0;
+  let sumSwR = 0;
+
+  for (const p of players) {
+    const rb = p.ratingBreakdown || {};
+    sumKpr += num(p.kpr, 0);
+    sumAdr += num(p.adr, 0);
+    sumSurv += Math.max(0, Math.min(1, 1 - num(p.dpr, 0))) * 100;
+    sumKast += num(p.kastPercent, 0);
+    sumMk += totalMultiKills(p);
+    sumSwing += num(p.roundSwingPercent, 0);
+    sumKR += num(rb.killsRating, 1.0);
+    sumDR += num(rb.damageRating, 1.0);
+    sumSR += num(rb.survivalRating, 1.0);
+    sumKastR += num(rb.kastRating, 1.0);
+    sumMkR += num(rb.multiKillRating, 1.0);
+    sumSwR += num(rb.roundSwingRating, 1.0);
+  }
+
+  return {
+    kpr: sumKpr / n,
+    adr: sumAdr / n,
+    survivalPct: sumSurv / n,
+    kastPct: sumKast / n,
+    multiKills: sumMk / n,
+    swingPct: sumSwing / n,
+    killsRating: sumKR / n,
+    damageRating: sumDR / n,
+    survivalRating: sumSR / n,
+    kastRating: sumKastR / n,
+    multiKillRating: sumMkR / n,
+    roundSwingRating: sumSwR / n,
+  };
+}
+
 function hydrateLookups(data) {
   state.playersById.clear();
   state.aimById.clear();
@@ -909,6 +972,8 @@ function hydrateLookups(data) {
   for (const r of data.rounds) {
     state.roundsByNum.set(r.roundNumber, r);
   }
+
+  state.matchAverages = computeMatchAverages(data.players);
 
   const rawAim = Array.isArray(data.aimStats) ? data.aimStats : [];
   state.normalizedAimList = rawAim.map((entry) => {
@@ -1563,7 +1628,7 @@ function renderAimStats() {
     return;
   }
 
-  const renderRow = (entry, showTeamTag) => {
+  const renderRow = (entry) => {
     const ttdCls = msSpeedClass(entry.avgTimeToDamageMs, 510, 680);
     const ttkCls = msSpeedClass(entry.avgTimeToKillMs, 650, 880);
     const headAccCls = statPolarityClass(entry.headAccuracyPercent, 32.0, 18.0, 'val-strong');
@@ -1580,7 +1645,6 @@ function renderAimStats() {
         <td>
           <div class="player-cell">
             <span class="player-name">${esc(entry.name)}</span>
-            ${showTeamTag ? `<span class="player-team-pill">${esc(teamDisplayName(entry.team))}</span>` : ''}
           </div>
         </td>
         <td>
@@ -1600,24 +1664,18 @@ function renderAimStats() {
     `;
   };
 
-  if (state.aimGroupMode === 'teams') {
-    const groups = [
-      { code: 'A', entries: sortAimEntries(filtered.filter((e) => e.team === 'A')) },
-      { code: 'B', entries: sortAimEntries(filtered.filter((e) => e.team === 'B')) },
-    ].filter((g) => g.entries.length > 0);
+  const groups = [
+    { code: 'A', entries: sortAimEntries(filtered.filter((e) => e.team === 'A')) },
+    { code: 'B', entries: sortAimEntries(filtered.filter((e) => e.team === 'B')) },
+  ].filter((g) => g.entries.length > 0);
 
-    dom['aim-tbody'].innerHTML = groups
-      .map(
-        (g) =>
-          buildTeamGroupRowHtml(g.code, columns.length) +
-          g.entries.map((e) => renderRow(e, false)).join('')
-      )
-      .join('');
-  } else {
-    dom['aim-tbody'].innerHTML = sortAimEntries(filtered)
-      .map((e) => renderRow(e, true))
-      .join('');
-  }
+  dom['aim-tbody'].innerHTML = groups
+    .map(
+      (g) =>
+        buildTeamGroupRowHtml(g.code, columns.length) +
+        g.entries.map(renderRow).join('')
+    )
+    .join('');
 }
 
 // ============================================================================
@@ -1926,14 +1984,18 @@ function renderEventLedger(round) {
   dom['event-ledger'].innerHTML = events
     .map((ev, idx) => {
       const eType = normEventType(ev.eventType);
+      const isSuicide = String(ev.eventType ?? '').toLowerCase() === 'suicide';
       const defaultSide = eType === 'bomb_planted' || eType === 'bomb_exploded' ? 'T' : 'CT';
       const actorSide = normSide(ev.actorSide) || defaultSide;
       const targetSide = normSide(ev.targetSide) || (actorSide === 'CT' ? 'T' : 'CT');
-      const probBefore = Math.round(normProb(ev.ctWinProbBefore) * 100);
-      const probAfter = Math.round(normProb(ev.ctWinProbAfter) * 100);
+      const probBeforePct = normProb(ev.ctWinProbBefore) * 100;
+      const probAfterPct = normProb(ev.ctWinProbAfter) * 100;
+      const probBeforeStr = probBeforePct.toFixed(1);
+      const probAfterStr = probAfterPct.toFixed(1);
       const actorSwing = num(ev.actorSwingPercent, 0);
       const targetSwing = num(ev.targetSwingPercent, 0);
-      const sCls = swingClass(actorSwing);
+      const displaySwing = isSuicide && Math.abs(actorSwing) < 0.05 ? targetSwing : actorSwing;
+      const sCls = swingClass(displaySwing);
       const swingColorCls =
         sCls === 'pos'
           ? actorSide === 'T'
@@ -1974,16 +2036,16 @@ function renderEventLedger(round) {
       const aliveText = `${num(ev.ctAliveBefore, 0)}v${num(ev.tAliveBefore, 0)}`;
       const tSec = Math.max(0, num(ev.timeSeconds, 0));
       const swingTitle = ev.targetName
-        ? `${ev.actorName || 'Actor'} (${actorSide}): ${fmtSigned(actorSwing, 1, '%')} · ${ev.targetName} (${targetSide}): ${fmtSigned(targetSwing, 1, '%')}`
-        : `${actorSide} Round Swing: ${fmtSigned(actorSwing, 1, '%')}`;
+        ? `CT Win Chance: ${probBeforeStr}% → ${probAfterStr}% · ${ev.actorName || 'Actor'} (${actorSide}): ${fmtSigned(actorSwing, 1, '%')} · ${ev.targetName} (${targetSide}): ${fmtSigned(targetSwing, 1, '%')}`
+        : `CT Win Chance: ${probBeforeStr}% → ${probAfterStr}% · ${actorSide} Swing: ${fmtSigned(displaySwing, 1, '%')}`;
 
       return `
         <li class="ledger-row" data-event-index="${idx}" data-event-time="${tSec.toFixed(2)}">
           <span class="ledger-time">${fmtClock(tSec)}</span>
           <span class="ledger-alive" title="CT vs T alive before event">${aliveText}</span>
           <div class="ledger-desc">${actionHtml}</div>
-          <span class="ledger-prob" title="CT Win Probability shift">${probBefore}% → ${probAfter}%</span>
-          <span class="ledger-swing ${swingColorCls}" title="${esc(swingTitle)}">${fmtSigned(actorSwing, 1, '%')}</span>
+          <span class="ledger-prob" title="CT Win Probability shift">${probBeforeStr}% → ${probAfterStr}%</span>
+          <span class="ledger-swing ${swingColorCls}" title="${esc(swingTitle)}">${fmtSigned(displaySwing, 1, '%')}</span>
         </li>
       `;
     })
@@ -2151,27 +2213,75 @@ function renderPlayerDrawer(p) {
   `;
 
   const rb = p.ratingBreakdown || {};
+  const avg = state.matchAverages || computeMatchAverages(state.analysis?.players || []);
+  const survPct = Math.max(0, Math.min(1, 1 - num(p.dpr, 0))) * 100;
+  const mkTotal = totalMultiKills(p);
   const breakdownItems = [
-    { label: 'Kills', val: num(rb.killsRating, 1.0) },
-    { label: 'Damage', val: num(rb.damageRating, 1.0) },
-    { label: 'Survival', val: num(rb.survivalRating, 1.0) },
-    { label: 'KAST', val: num(rb.kastRating, 1.0) },
-    { label: 'Multi-Kill', val: num(rb.multiKillRating, 1.0) },
-    { label: 'Round Swing', val: num(rb.roundSwingRating, 1.0) },
+    {
+      label: 'Kills',
+      val: num(rb.killsRating, avg.killsRating),
+      avgVal: avg.killsRating,
+      actualText: `${num(p.kpr).toFixed(2)} KPR`,
+      avgText: `avg ${avg.kpr.toFixed(2)}`,
+    },
+    {
+      label: 'Damage',
+      val: num(rb.damageRating, avg.damageRating),
+      avgVal: avg.damageRating,
+      actualText: `${num(p.adr).toFixed(1)} ADR`,
+      avgText: `avg ${avg.adr.toFixed(1)}`,
+    },
+    {
+      label: 'Survival',
+      val: num(rb.survivalRating, avg.survivalRating),
+      avgVal: avg.survivalRating,
+      actualText: `${Math.round(survPct)}%`,
+      avgText: `avg ${Math.round(avg.survivalPct)}%`,
+    },
+    {
+      label: 'KAST',
+      val: num(rb.kastRating, avg.kastRating),
+      avgVal: avg.kastRating,
+      actualText: `${num(p.kastPercent).toFixed(1)}%`,
+      avgText: `avg ${avg.kastPct.toFixed(1)}%`,
+    },
+    {
+      label: 'Multi-Kill',
+      val: num(rb.multiKillRating, avg.multiKillRating),
+      avgVal: avg.multiKillRating,
+      actualText: `${mkTotal}`,
+      avgText: `avg ${avg.multiKills.toFixed(1)}`,
+    },
+    {
+      label: 'Round Swing',
+      val: num(rb.roundSwingRating, avg.roundSwingRating),
+      avgVal: avg.roundSwingRating,
+      actualText: fmtSigned(overallSwing, 2, '%'),
+      avgText: `avg ${fmtSigned(avg.swingPct, 1, '%')}`,
+    },
   ];
 
   const ratingBarsHtml = breakdownItems
     .map((item) => {
       const widthPct = Math.max(2, Math.min(100, (item.val / 2.0) * 100));
-      const tier = ratingTier(item.val);
+      const avgPct = Math.max(8, Math.min(92, (item.avgVal / 2.0) * 100));
+      const delta = item.val - item.avgVal;
+      const tier = delta >= 0.1 ? 'high' : delta <= -0.1 ? 'low' : 'mid';
+      const tip = `${item.label}: ${item.actualText} (${item.avgText}) · Sub-rating ${item.val.toFixed(2)} vs ${item.avgVal.toFixed(2)} match avg`;
       return `
         <div class="rating-bar-row">
-          <span class="rating-bar-label">${esc(item.label)}</span>
-          <div class="rating-bar-track" title="${item.label}: ${item.val.toFixed(2)} (1.00 baseline)">
-            <div class="rating-bar-baseline" aria-hidden="true"></div>
+          <div class="rating-bar-meta">
+            <span class="rating-bar-label">${esc(item.label)}</span>
+            <span class="rating-bar-sub">${esc(item.avgText)}</span>
+          </div>
+          <div class="rating-bar-track" title="${esc(tip)}">
+            <div class="rating-bar-baseline" style="left:${avgPct.toFixed(1)}%" aria-hidden="true"></div>
             <div class="rating-bar-fill ${tier}" style="width:${widthPct.toFixed(1)}%"></div>
           </div>
-          <span class="rating-bar-val ${tier === 'high' ? 'text-pos' : tier === 'low' ? 'text-neg' : ''}">${item.val.toFixed(2)}</span>
+          <div class="rating-bar-val-group" title="${esc(tip)}">
+            <span class="rating-bar-val ${tier === 'high' ? 'text-pos' : tier === 'low' ? 'text-neg' : ''}">${esc(item.actualText)}</span>
+            <span class="rating-bar-rtg">${item.val.toFixed(2)} rtg</span>
+          </div>
         </div>
       `;
     })
@@ -2197,7 +2307,7 @@ function renderPlayerDrawer(p) {
     <section class="drawer-section">
       <div class="drawer-section-head">
         <h3 class="drawer-section-title">Rating Breakdown</h3>
-        <span class="drawer-section-note mono">1.00 baseline</span>
+        <span class="drawer-section-note mono">Marker = match avg</span>
       </div>
       <div class="rating-bars">${ratingBarsHtml}</div>
     </section>
@@ -2572,16 +2682,6 @@ function bindEvents() {
   bindPlayerRowOpen(dom['scoreboard-tbody']);
 
   // --- Aim Stats Controls ---
-  dom['aim-group-toggle'].addEventListener('click', (evt) => {
-    const btn = evt.target.closest('button[data-group]');
-    if (!btn) return;
-    state.aimGroupMode = btn.dataset.group;
-    dom['aim-group-toggle'].querySelectorAll('.seg-btn').forEach((el) => {
-      el.classList.toggle('active', el.dataset.group === state.aimGroupMode);
-    });
-    renderAimStats();
-  });
-
   dom['aim-search-input'].addEventListener('input', (evt) => {
     state.aimSearchQuery = evt.target.value;
     renderAimStats();

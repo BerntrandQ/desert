@@ -606,8 +606,8 @@ fn analyze_round(
 
                 let mut is_opening = false;
                 let mut is_trade = false;
-                let actor_swing_pct: f64;
-                let target_swing_pct: f64;
+                let event_actor_swing_pct: f64;
+                let event_target_swing_pct: f64;
 
                 if is_enemy_kill {
                     let att_idx = att_idx_opt.unwrap();
@@ -615,10 +615,8 @@ fn analyze_round(
                         .attacker_side
                         .unwrap_or_else(|| kill.victim_side.opposite());
 
-                    // Positive win-probability gain for attacker's team (0.0 for post-round /
-                    // late-bomb exit kills; never negative on a kill per HLTV Oct 2026),
-                    // scaled for team conservation and damped when the attacker's side loses
-                    // the round (HLTV Rating 3.0).
+                    // Exact win-probability shift for the round ledger (0.0 for post-round /
+                    // late-bomb exit kills; never negative on a kill per HLTV Oct 2026).
                     let raw_team_gain_pct = if freeze_prob {
                         0.0
                     } else {
@@ -628,6 +626,8 @@ fn analyze_round(
                         }
                         .max(0.0)
                     };
+                    // Calibrated player-level credit (scaled for team conservation & damped
+                    // when the attacker's side loses the round per HLTV Rating 3.0).
                     let outcome_damp = if att_side == round.winner_side {
                         1.0
                     } else {
@@ -649,12 +649,13 @@ fn analyze_round(
                                 && side_for_team(round, accums[a_idx].team) == att_side
                         });
 
+                    let actor_credit_pct: f64;
                     if let Some(assister_idx) = valid_assister_idx {
                         let pair_dmg = scratch.get_pair_damage(assister_idx, vic_idx);
                         let meets_dmg_assist =
                             !has_damage_events || pair_dmg >= HLTV_ASSIST_MIN_DAMAGE;
                         if kill.assisted_flash || meets_dmg_assist {
-                            actor_swing_pct = team_gain_pct * KILLER_ASSISTED_SWING_SHARE;
+                            actor_credit_pct = team_gain_pct * KILLER_ASSISTED_SWING_SHARE;
                             let assister_swing = team_gain_pct * ASSISTER_SWING_SHARE;
                             scratch.round_state[assister_idx].swing += assister_swing;
                             accums[assister_idx].assists += 1;
@@ -665,12 +666,15 @@ fn analyze_round(
                                 scratch.round_state[assister_idx].had_assist = true;
                             }
                         } else {
-                            actor_swing_pct = team_gain_pct;
+                            actor_credit_pct = team_gain_pct;
                         }
                     } else {
-                        actor_swing_pct = team_gain_pct;
+                        actor_credit_pct = team_gain_pct;
                     }
-                    target_swing_pct = -team_gain_pct;
+                    let target_credit_pct = -team_gain_pct;
+
+                    event_actor_swing_pct = raw_team_gain_pct;
+                    event_target_swing_pct = -raw_team_gain_pct;
 
                     if bomb_planted && att_side == Side::T && !freeze_prob {
                         scratch.round_state[att_idx].post_plant_contrib = true;
@@ -705,13 +709,13 @@ fn analyze_round(
 
                     // Credit attacker kill & swing.
                     scratch.round_state[att_idx].kills += 1;
-                    scratch.round_state[att_idx].swing += actor_swing_pct;
+                    scratch.round_state[att_idx].swing += actor_credit_pct;
                     accums[att_idx].kills += 1;
                     if kill.headshot {
                         accums[att_idx].headshots += 1;
                     }
                     accums[att_idx].side_mut(att_side).kills += 1;
-                    scratch.round_state[vic_idx].swing += target_swing_pct;
+                    scratch.round_state[vic_idx].swing += target_credit_pct;
 
                     scratch.recent_deaths.push(RecentDeath {
                         time_seconds: kill.time_seconds,
@@ -732,10 +736,10 @@ fn analyze_round(
                         }
                         .min(0.0)
                     };
-                    actor_swing_pct = own_team_delta;
-                    target_swing_pct = 0.0;
+                    event_actor_swing_pct = own_team_delta;
+                    event_target_swing_pct = 0.0;
                     if let Some(att_idx) = att_idx_opt {
-                        scratch.round_state[att_idx].swing += actor_swing_pct;
+                        scratch.round_state[att_idx].swing += own_team_delta;
                     }
                     if own_team_delta < 0.0 {
                         distribute_side_swing(
@@ -759,9 +763,9 @@ fn analyze_round(
                         }
                         .min(0.0)
                     };
-                    actor_swing_pct = 0.0;
-                    target_swing_pct = own_team_delta;
-                    scratch.round_state[vic_idx].swing += target_swing_pct;
+                    event_actor_swing_pct = 0.0;
+                    event_target_swing_pct = own_team_delta;
+                    scratch.round_state[vic_idx].swing += own_team_delta;
                     if own_team_delta < 0.0 {
                         distribute_side_swing(
                             round,
@@ -815,8 +819,8 @@ fn analyze_round(
                     t_alive_before: t_before,
                     ct_win_prob_before: round4(p_before),
                     ct_win_prob_after: round4(p_after),
-                    actor_swing_percent: round2(actor_swing_pct),
-                    target_swing_percent: round2(target_swing_pct),
+                    actor_swing_percent: round2(event_actor_swing_pct),
+                    target_swing_percent: round2(event_target_swing_pct),
                 });
 
                 // Mark round decided if elimination just completed during live play.
@@ -919,7 +923,7 @@ fn analyze_round(
                             t_alive_before: t_before,
                             ct_win_prob_before: round4(p_before),
                             ct_win_prob_after: round4(p_after),
-                            actor_swing_percent: round2(t_gain_pct),
+                            actor_swing_percent: round2(raw_t_gain_pct),
                             target_swing_percent: 0.0,
                         });
                     }
@@ -982,7 +986,7 @@ fn analyze_round(
                             t_alive_before: t_before,
                             ct_win_prob_before: round4(p_before),
                             ct_win_prob_after: 1.0,
-                            actor_swing_percent: round2(ct_gain_pct),
+                            actor_swing_percent: round2(raw_ct_gain_pct),
                             target_swing_percent: 0.0,
                         });
                     }
@@ -991,9 +995,10 @@ fn analyze_round(
                         let p_after = 0.0;
                         current_ct_prob = p_after;
 
-                        // Explosion swing is distributed via the exact round-end conservation
-                        // closure below (60% winning team, 40% post-plant contributors).
-                        let t_gain_pct = (p_before * 100.0).max(0.0) * BOMB_EVENT_SWING_SCALE;
+                        // Explosion player credit is distributed via the exact round-end
+                        // conservation closure below (60% winning team, 40% post-plant
+                        // contributors); the event records the exact win-probability shift.
+                        let raw_t_gain_pct = (p_before * 100.0).max(0.0);
 
                         win_prob_timeline.push(WinProbPoint {
                             time_seconds: round2(bomb.time_seconds),
@@ -1017,7 +1022,7 @@ fn analyze_round(
                             t_alive_before: t_before,
                             ct_win_prob_before: round4(p_before),
                             ct_win_prob_after: 0.0,
-                            actor_swing_percent: round2(t_gain_pct),
+                            actor_swing_percent: round2(raw_t_gain_pct),
                             target_swing_percent: 0.0,
                         });
                     }

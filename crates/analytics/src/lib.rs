@@ -920,13 +920,19 @@ mod tests {
         assert_eq!(find("a4").flash_assists, 1);
         assert_eq!(find("a4").kast_percent, 0.0);
 
-        // Lost-round kill by b4 is damped (< 8% direct swing).
-        let b4_kill = analysis.rounds[0]
-            .events
-            .iter()
-            .find(|e| e.actor_steam_id.as_deref() == Some("b4"))
-            .unwrap();
-        assert!(b4_kill.actor_swing_percent > 0.0 && b4_kill.actor_swing_percent < 8.0);
+        // Every event's swing value matches its exact win-probability shift 1:1.
+        for ev in &analysis.rounds[0].events {
+            let prob_delta_pct = ((ev.ct_win_prob_after - ev.ct_win_prob_before) * 100.0).abs();
+            assert!(
+                (ev.actor_swing_percent.abs() - prob_delta_pct).abs() <= 0.05,
+                "event swing {:.2}% did not match win-prob delta {:.2}%",
+                ev.actor_swing_percent,
+                prob_delta_pct
+            );
+        }
+
+        // Lost-round player b4's accumulated swing stays damped despite getting 2 kills.
+        assert!(find("b4").round_swing_percent < 10.0);
 
         // Exact team conservation: CT sum == +(1 - p_start) * 100%, T sum == -(1 - p_start) * 100%, total == 0.00%.
         let expected_team_swing = (1.0 - ct_win_prob(5, 5, false, 0.0)) * 100.0;
