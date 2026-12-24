@@ -18,10 +18,14 @@ use crate::win_prob::{classify_buy_type, compute_econ_diff_ratio, ct_win_prob};
 const TRADE_WINDOW_SECONDS: f64 = 5.0;
 
 /// Fraction of positive kill swing awarded to the killer when an assister is present.
-const KILLER_ASSISTED_SWING_SHARE: f64 = 0.80;
+const KILLER_ASSISTED_SWING_SHARE: f64 = 0.75;
 
 /// Fraction of positive kill swing awarded to an enemy assister / flash assister.
-const ASSISTER_SWING_SHARE: f64 = 0.20;
+const ASSISTER_SWING_SHARE: f64 = 0.25;
+
+/// HLTV Rating 3.0 (Oct 2026): kills occurring when fewer than 10 seconds remain on the
+/// 40s C4 timer (`> 30s` after plant) do not contribute Round Swing when the bomb explodes.
+const LATE_BOMB_CUTOFF_SECONDS: f64 = 30.0;
 
 /// Side-specific accumulator used to compute CT and T ratings cleanly.
 #[derive(Debug, Default, Clone)]
@@ -109,6 +113,7 @@ struct RoundPlayerState {
     died_in_round: bool,
     had_assist: bool,
     was_traded: bool,
+    post_plant_contrib: bool,
     damage: u32,
     swing: f64,
 }
@@ -449,6 +454,7 @@ fn analyze_round(
     );
 
     let has_valid_end_tick = round.end_tick > round.freeze_end_tick;
+    let mut bomb_plant_time: Option<f64> = None;
 
     for ev in chrono {
         match ev {
@@ -464,6 +470,15 @@ fn analyze_round(
 
                 let is_post_round =
                     round_decided || (has_valid_end_tick && kill.tick > round.end_tick);
+                // HLTV Rating 3.0 (Oct 2026): ignore swing on late-bomb kills (<10s left on C4)
+                // when the bomb goes on to detonate.
+                let is_late_bomb_exit = !is_post_round
+                    && bomb_planted
+                    && round.end_reason == RoundEndReason::BombExploded
+                    && bomb_plant_time
+                        .is_some_and(|pt| (kill.time_seconds - pt) > LATE_BOMB_CUTOFF_SECONDS);
+                let freeze_prob = is_post_round || is_late_bomb_exit;
+
                 let ct_before = ct_alive.min(5);
                 let t_before = t_alive.min(5);
                 let p_before = current_ct_prob;
@@ -475,9 +490,9 @@ fn analyze_round(
                     Side::T => t_alive = t_alive.saturating_sub(1),
                 }
 
-                // Post-round exit kills count toward K/D/HS/KAST/multi-kills, while keeping
-                // round win-probability locked once the round outcome is already decided.
-                let p_after = if is_post_round {
+                // Post-round / late-bomb exit kills count toward K/D/HS/KAST/multi-kills, while
+                // keeping round win-probability locked once the outcome is effectively decided.
+                let p_after = if freeze_prob {
                     p_before
                 } else {
                     ct_win_prob(ct_alive.min(5), t_alive.min(5), bomb_planted, econ_ratio)
@@ -512,8 +527,9 @@ fn analyze_round(
                         .attacker_side
                         .unwrap_or_else(|| kill.victim_side.opposite());
 
-                    // Positive win-probability gain for attacker's team (0.0 for post-round kills).
-                    let team_gain_pct = if is_post_round {
+                    // Positive win-probability gain for attacker's team (0.0 for post-round /
+                    // late-bomb exit kills; never negative on a kill per HLTV Oct 2026).
+                    let team_gain_pct = if freeze_prob {
                         0.0
                     } else {
                         match att_side {
@@ -548,6 +564,10 @@ fn analyze_round(
                         actor_swing_pct = team_gain_pct;
                     }
                     target_swing_pct = -team_gain_pct;
+
+                    if bomb_planted && att_side == Side::T && !freeze_prob {
+                        scratch.round_state[att_idx].post_plant_contrib = true;
+                    }
 
                     // Opening kill / death detection (first in-round enemy kill).
                     if !opening_recorded && !is_post_round {
@@ -594,8 +614,9 @@ fn analyze_round(
                         traded: false,
                     });
                 } else if is_teamkill {
-                    // Teamkill harms own team's win probability: assign negative swing to attacker.
-                    let own_team_delta = if is_post_round {
+                    // Teamkill harms own team's win probability: assign negative swing to attacker
+                    // and mirror positive gain to opposing alive players to preserve zero-sum.
+                    let own_team_delta = if freeze_prob {
                         0.0
                     } else {
                         match kill.victim_side {
@@ -609,9 +630,20 @@ fn analyze_round(
                     if let Some(att_idx) = att_idx_opt {
                         scratch.round_state[att_idx].swing += actor_swing_pct;
                     }
+                    if own_team_delta < 0.0 {
+                        distribute_side_swing(
+                            round,
+                            accums,
+                            scratch,
+                            kill.victim_side.opposite(),
+                            true,
+                            -own_team_delta,
+                        );
+                    }
                 } else {
-                    // Suicide harms own team's win probability: assign negative swing to victim.
-                    let own_team_delta = if is_post_round {
+                    // Suicide harms own team's win probability: assign negative swing to victim
+                    // and mirror positive gain to opposing alive players to preserve zero-sum.
+                    let own_team_delta = if freeze_prob {
                         0.0
                     } else {
                         match kill.victim_side {
@@ -623,6 +655,16 @@ fn analyze_round(
                     actor_swing_pct = 0.0;
                     target_swing_pct = own_team_delta;
                     scratch.round_state[vic_idx].swing += target_swing_pct;
+                    if own_team_delta < 0.0 {
+                        distribute_side_swing(
+                            round,
+                            accums,
+                            scratch,
+                            kill.victim_side.opposite(),
+                            true,
+                            -own_team_delta,
+                        );
+                    }
                 }
 
                 let actor_name = att_idx_opt.map(|i| accums[i].name.clone());
@@ -704,6 +746,7 @@ fn analyze_round(
                             continue;
                         }
                         bomb_planted = true;
+                        bomb_plant_time = Some(bomb.time_seconds);
                         let p_after = if round_decided {
                             p_before
                         } else {
@@ -712,8 +755,25 @@ fn analyze_round(
                         current_ct_prob = p_after;
 
                         let t_gain_pct = ((p_before - p_after) * 100.0).max(0.0);
-                        if let Some(p_idx) = actor_idx {
-                            scratch.round_state[p_idx].swing += t_gain_pct;
+                        if t_gain_pct > 0.0 {
+                            if let Some(p_idx) = actor_idx {
+                                scratch.round_state[p_idx].swing += t_gain_pct;
+                                scratch.round_state[p_idx].post_plant_contrib = true;
+                            } else {
+                                distribute_side_swing(
+                                    round, accums, scratch, Side::T, true, t_gain_pct,
+                                );
+                            }
+                            distribute_side_swing(
+                                round,
+                                accums,
+                                scratch,
+                                Side::Ct,
+                                true,
+                                -t_gain_pct,
+                            );
+                        } else if let Some(p_idx) = actor_idx {
+                            scratch.round_state[p_idx].post_plant_contrib = true;
                         }
 
                         let actor_name = actor_idx.map(|i| accums[i].name.clone());
@@ -757,8 +817,22 @@ fn analyze_round(
                         current_ct_prob = p_after;
 
                         let ct_gain_pct = ((p_after - p_before) * 100.0).max(0.0);
-                        if let Some(p_idx) = actor_idx {
-                            scratch.round_state[p_idx].swing += ct_gain_pct;
+                        if ct_gain_pct > 0.0 {
+                            if let Some(p_idx) = actor_idx {
+                                scratch.round_state[p_idx].swing += ct_gain_pct;
+                            } else {
+                                distribute_side_swing(
+                                    round, accums, scratch, Side::Ct, true, ct_gain_pct,
+                                );
+                            }
+                            distribute_side_swing(
+                                round,
+                                accums,
+                                scratch,
+                                Side::T,
+                                true,
+                                -ct_gain_pct,
+                            );
                         }
 
                         let actor_name = actor_idx.map(|i| accums[i].name.clone());
@@ -798,6 +872,43 @@ fn analyze_round(
                         let p_after = 0.0;
                         current_ct_prob = p_after;
 
+                        let t_gain_pct = (p_before * 100.0).max(0.0);
+                        if t_gain_pct > 0.0 {
+                            // HLTV Rating 3.0 (Oct 2026): distribute excess detonation swing
+                            // among post-plant T contributors (planter + post-plant killers),
+                            // mirrored negatively across surviving CTs for strict zero-sum.
+                            let contrib_count = accums
+                                .iter()
+                                .enumerate()
+                                .filter(|(idx, acc)| {
+                                    side_for_team(round, acc.team) == Side::T
+                                        && scratch.round_state[*idx].post_plant_contrib
+                                })
+                                .count();
+                            if contrib_count > 0 {
+                                let share = t_gain_pct / contrib_count as f64;
+                                for (idx, acc) in accums.iter().enumerate() {
+                                    if side_for_team(round, acc.team) == Side::T
+                                        && scratch.round_state[idx].post_plant_contrib
+                                    {
+                                        scratch.round_state[idx].swing += share;
+                                    }
+                                }
+                            } else {
+                                distribute_side_swing(
+                                    round, accums, scratch, Side::T, true, t_gain_pct,
+                                );
+                            }
+                            distribute_side_swing(
+                                round,
+                                accums,
+                                scratch,
+                                Side::Ct,
+                                true,
+                                -t_gain_pct,
+                            );
+                        }
+
                         win_prob_timeline.push(WinProbPoint {
                             time_seconds: round2(bomb.time_seconds),
                             ct_win_prob: 0.0,
@@ -820,7 +931,7 @@ fn analyze_round(
                             t_alive_before: t_before,
                             ct_win_prob_before: round4(p_before),
                             ct_win_prob_after: 0.0,
-                            actor_swing_percent: 0.0,
+                            actor_swing_percent: round2(t_gain_pct),
                             target_swing_percent: 0.0,
                         });
                     }
@@ -829,37 +940,51 @@ fn analyze_round(
         }
     }
 
-    // Resolve round end onto the win probability timeline.
+    // Resolve round end onto the win probability timeline and close any residual win-prob
+    // gap strictly zero-sum between winning and losing sides.
     let final_ct_prob = match round.winner_side {
         Side::Ct => 1.0,
         Side::T => 0.0,
     };
 
-    // If CTs won by running out the clock while Ts were still alive, share the
-    // remaining win-probability gain among CTs who survived until the clock expired.
-    if round.end_reason == RoundEndReason::TimeRanOut
-        && round.winner_side == Side::Ct
-        && current_ct_prob < 1.0
-    {
-        let mut ct_survivors: usize = 0;
-        for (idx, acc) in accums.iter().enumerate() {
-            if side_for_team(round, acc.team) == Side::Ct
-                && !scratch.round_state[idx].died_in_round
-            {
-                ct_survivors += 1;
-            }
-        }
-        if ct_survivors > 0 {
-            let remaining_pct = (1.0 - current_ct_prob) * 100.0;
-            let per_survivor = remaining_pct / ct_survivors as f64;
-            for (idx, acc) in accums.iter().enumerate() {
-                if side_for_team(round, acc.team) == Side::Ct
-                    && !scratch.round_state[idx].died_in_round
-                {
-                    scratch.round_state[idx].swing += per_survivor;
+    let residual_win_pct = match round.winner_side {
+        Side::Ct => (1.0 - current_ct_prob) * 100.0,
+        Side::T => current_ct_prob * 100.0,
+    };
+    if residual_win_pct > 1e-4 {
+        let loser_side = round.winner_side.opposite();
+        if round.end_reason == RoundEndReason::BombExploded && round.winner_side == Side::T {
+            let contrib_count = accums
+                .iter()
+                .enumerate()
+                .filter(|(idx, acc)| {
+                    side_for_team(round, acc.team) == Side::T
+                        && scratch.round_state[*idx].post_plant_contrib
+                })
+                .count();
+            if contrib_count > 0 {
+                let share = residual_win_pct / contrib_count as f64;
+                for (idx, acc) in accums.iter().enumerate() {
+                    if side_for_team(round, acc.team) == Side::T
+                        && scratch.round_state[idx].post_plant_contrib
+                    {
+                        scratch.round_state[idx].swing += share;
+                    }
                 }
+            } else {
+                distribute_side_swing(round, accums, scratch, Side::T, true, residual_win_pct);
             }
+        } else {
+            distribute_side_swing(
+                round,
+                accums,
+                scratch,
+                round.winner_side,
+                true,
+                residual_win_pct,
+            );
         }
+        distribute_side_swing(round, accums, scratch, loser_side, true, -residual_win_pct);
     }
 
     let last_time = win_prob_timeline
@@ -1210,4 +1335,55 @@ fn finalize_player_stats(acc: PlayerAccum) -> PlayerStats {
 #[inline]
 fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
+}
+
+/// Distributes `delta_pct` equally across players on `target_side`, preferring
+/// players alive during the live round when `prefer_alive` is `true` and falling
+/// back to all players on `target_side` when none remain alive.
+fn distribute_side_swing(
+    round: &ParsedRound,
+    accums: &[PlayerAccum],
+    scratch: &mut RoundScratch,
+    target_side: Side,
+    prefer_alive: bool,
+    delta_pct: f64,
+) {
+    if delta_pct.abs() < 1e-9 {
+        return;
+    }
+
+    if prefer_alive {
+        let alive_count = accums
+            .iter()
+            .enumerate()
+            .filter(|(idx, acc)| {
+                side_for_team(round, acc.team) == target_side
+                    && !scratch.round_state[*idx].died_in_round
+            })
+            .count();
+        if alive_count > 0 {
+            let share = delta_pct / alive_count as f64;
+            for (idx, acc) in accums.iter().enumerate() {
+                if side_for_team(round, acc.team) == target_side
+                    && !scratch.round_state[idx].died_in_round
+                {
+                    scratch.round_state[idx].swing += share;
+                }
+            }
+            return;
+        }
+    }
+
+    let side_count = accums
+        .iter()
+        .filter(|acc| side_for_team(round, acc.team) == target_side)
+        .count();
+    if side_count > 0 {
+        let share = delta_pct / side_count as f64;
+        for (idx, acc) in accums.iter().enumerate() {
+            if side_for_team(round, acc.team) == target_side {
+                scratch.round_state[idx].swing += share;
+            }
+        }
+    }
 }

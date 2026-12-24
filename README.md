@@ -43,8 +43,8 @@ New matches are deduplicated by SHA-256 and pushed live to open browser tabs ove
 
 ## How Rating & Round Swing Work
 
-- **Round Swing**: At each kill, bomb plant, or defuse, Desert estimates win probability from alive counts, bomb state, and economy. The delta (`after − before`) is credited to the players involved (assisted kills split 80/20).
-- **Composite Rating**: Six sub-ratings normalized to `1.00` — Round Swing (`26%`), Kills (`22%`), Damage (`20%`), KAST (`14%`), Survival (`10%`), and Multi-Kills (`8%`).
+- **Round Swing**: At each kill, bomb plant, defuse, or round resolution, Desert estimates win probability from alive counts, bomb state, and economy. Changes are strictly zero-sum across teams (assisted kills split 75/25).
+- **Composite Rating**: Six sub-ratings normalized to `1.00` against CS2 MR12 LAN baselines — Round Swing (`25%`), Damage (`24%`), Kills (`23%`), KAST (`10%`), Survival (`10%`), and Multi-Kills (`8%`).
 
 ## Project Layout
 

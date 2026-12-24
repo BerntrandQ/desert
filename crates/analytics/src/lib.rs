@@ -222,9 +222,13 @@ mod tests {
         assert_eq!(b1.opening_deaths, 1);
         assert!(b1.round_swing_percent < -15.0);
 
-        // a3 defused the bomb -> positive swing
+        // a3 defused the bomb -> strictly higher swing than non-defusing CT teammate a4,
+        // and total swing across all 10 players is strictly zero-sum.
         let a3 = analysis.players.iter().find(|p| p.steam_id == "a3").unwrap();
-        assert!(a3.round_swing_percent > 0.0);
+        let a4 = analysis.players.iter().find(|p| p.steam_id == "a4").unwrap();
+        assert!(a3.round_swing_percent > a4.round_swing_percent);
+        let sum_swing: f64 = analysis.players.iter().map(|p| p.round_swing_percent).sum();
+        assert!(sum_swing.abs() <= 0.1, "expected zero-sum round swing, got {}", sum_swing);
     }
 
     #[test]
@@ -563,13 +567,20 @@ mod tests {
         assert_eq!(analysis.aim_stats.len(), 10);
         assert_eq!(analysis.rounds.len(), 24);
 
-        // Verify average composite rating across all 10 players is calibrated near 1.00.
+        // Verify average composite rating across all 10 players is calibrated near 1.00,
+        // and total Round Swing across all 10 players obeys zero-sum conservation.
         let avg_rating: f64 =
             analysis.players.iter().map(|p| p.rating).sum::<f64>() / analysis.players.len() as f64;
         assert!(
             (0.95..=1.10).contains(&avg_rating),
             "expected average rating in [0.95, 1.10], got {:.3}",
             avg_rating
+        );
+        let sum_swing: f64 = analysis.players.iter().map(|p| p.round_swing_percent).sum();
+        assert!(
+            sum_swing.abs() <= 0.15,
+            "expected zero-sum match round swing, got {:.3}%",
+            sum_swing
         );
 
         // Verify all floats across players and aim_stats are finite, aligned, and realistic.
@@ -809,15 +820,26 @@ mod tests {
         let analysis = analyze_match(&parsed);
         let find = |id: &str| analysis.players.iter().find(|p| p.steam_id == id).unwrap();
 
-        // Post-round kill counts on scoreboard (K/D), NOT opening kill, 0 swing!
+        // Post-round kill counts on scoreboard (K/D), NOT opening kill, and awards 0 kill swing
+        // (b1 receives the exact same losing-team TimeRanOut debit as teammate b2 who got 0 kills).
+        let kill_ev = &analysis.rounds[0].events[0];
+        assert_eq!(kill_ev.actor_swing_percent, 0.0);
+        assert_eq!(kill_ev.target_swing_percent, 0.0);
+
         let b1 = find("b1");
+        let b2 = find("b2");
         assert_eq!(b1.kills, 1);
         assert_eq!(b1.opening_kills, 0);
-        assert_eq!(b1.round_swing_percent, 0.0);
+        assert_eq!(b1.round_swing_percent, b2.round_swing_percent);
+        assert!(b1.round_swing_percent < -5.0);
 
         // a1 survived until TimeRanOut (still receives CT survivor swing) and records death.
         let a1 = find("a1");
         assert_eq!(a1.deaths, 1);
         assert!(a1.round_swing_percent > 5.0);
+
+        // Strict zero-sum across all 10 players.
+        let total_swing: f64 = analysis.players.iter().map(|p| p.round_swing_percent).sum();
+        assert!(total_swing.abs() <= 0.1, "expected zero-sum swing, got {}", total_swing);
     }
 }
