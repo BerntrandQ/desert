@@ -178,7 +178,6 @@ const state = {
 
   // Scoreboard controls
   sideFilter: 'ALL', // 'ALL' | 'CT' | 'T'
-  groupMode: 'teams', // 'teams' | 'combined'
   searchQuery: '',
   sortKey: 'rating',
   sortDir: 'desc',
@@ -270,7 +269,6 @@ function cacheDom() {
     'panel-rounds',
     'scoreboard-context',
     'side-filter-group',
-    'group-mode-toggle',
     'player-search-input',
     'scoreboard-thead',
     'scoreboard-tbody',
@@ -461,6 +459,14 @@ function msSpeedClass(val, fastThreshold, slowThreshold) {
   if (n <= fastThreshold) return 'fast';
   if (n >= slowThreshold) return 'slow';
   return '';
+}
+
+function statPolarityClass(val, highThreshold, lowThreshold, neutralCls = '') {
+  const n = nullableNum(val);
+  if (n === null) return 'text-muted';
+  if (n >= highThreshold) return 'stat-pos';
+  if (n < lowThreshold) return 'stat-neg';
+  return neutralCls;
 }
 
 function normEndReason(reason) {
@@ -1340,20 +1346,41 @@ function renderScoreboard() {
     ...players.map((p) => Math.abs(getPlayerMetricBySide(p).swing))
   );
 
-  const renderRow = (p, showTeamTag) => {
+  const renderRow = (p) => {
     const { rating, swing } = getPlayerMetricBySide(p);
     const tier = ratingTier(rating);
     const sCls = swingClass(swing);
     const barPct = Math.min(50, (Math.abs(swing) / maxAbsSwing) * 50);
+
+    const kills = num(p.kills);
+    const deaths = num(p.deaths);
+    const kdRatio = deaths > 0 ? kills / deaths : kills;
+    const kdCls = statPolarityClass(kdRatio, 1.2, 0.85, 'val-strong');
+
     const kdDiff = Math.round(num(p.kdDiff));
-    const kdDiffCls = kdDiff > 0 ? 'text-pos' : kdDiff < 0 ? 'text-neg' : 'text-muted';
+    const kdDiffCls = kdDiff > 0 ? 'stat-pos' : kdDiff < 0 ? 'stat-neg' : 'text-muted';
+
+    const adr = num(p.adr);
+    const adrCls = statPolarityClass(adr, 85.0, 60.0, 'val-strong');
+
+    const kast = num(p.kastPercent);
+    const kastCls = statPolarityClass(kast, 78.0, 60.0);
+
+    const hs = num(p.hsPercent);
+    const hsCls = hs >= 55.0 ? 'stat-accent' : '';
+
+    const fk = num(p.openingKills);
+    const fd = num(p.openingDeaths);
+    const openingCls = fk > fd ? 'stat-pos' : fk < fd ? 'stat-neg' : fk === 0 ? 'text-muted' : '';
 
     const mk = p.multiKills || {};
     const mkTotal = totalMultiKills(p);
+    const mkCls = mkTotal >= 4 ? 'stat-pos' : mkTotal > 0 ? 'val-strong' : 'text-muted';
     const mkTitle = `2K: ${num(mk.k2)} · 3K: ${num(mk.k3)} · 4K: ${num(mk.k4)} · 5K: ${num(mk.k5)}`;
 
     const cl = p.clutches || {};
     const clWins = num(p.clutchWins);
+    const clCls = clWins > 0 ? 'stat-pos' : 'text-muted';
     const clTitle = `1v1: ${num(cl.v1)} · 1v2: ${num(cl.v2)} · 1v3: ${num(cl.v3)} · 1v4: ${num(cl.v4)} · 1v5: ${num(cl.v5)} (${num(cl.attempts)} attempts)`;
 
     return `
@@ -1361,7 +1388,6 @@ function renderScoreboard() {
         <td>
           <div class="player-cell">
             <span class="player-name">${esc(p.name)}</span>
-            ${showTeamTag ? `<span class="player-team-pill">${esc(teamDisplayName(p.team))}</span>` : ''}
           </div>
         </td>
         <td>
@@ -1376,36 +1402,30 @@ function renderScoreboard() {
             </span>
           </div>
         </td>
-        <td class="val-strong">${num(p.kills)}–${num(p.deaths)}</td>
+        <td class="${kdCls}">${kills}–${deaths}</td>
         <td class="${kdDiffCls}">${fmtSignedInt(kdDiff)}</td>
-        <td class="val-strong">${num(p.adr).toFixed(1)}</td>
-        <td>${num(p.kastPercent).toFixed(1)}%</td>
-        <td>${Math.round(num(p.hsPercent))}%</td>
-        <td>${num(p.openingKills)}:${num(p.openingDeaths)}</td>
-        <td title="${esc(mkTitle)}">${mkTotal > 0 ? mkTotal : '—'}</td>
-        <td title="${esc(clTitle)}">${clWins > 0 ? clWins : '—'}</td>
+        <td class="${adrCls}">${adr.toFixed(1)}</td>
+        <td class="${kastCls}">${kast.toFixed(1)}%</td>
+        <td class="${hsCls}">${Math.round(hs)}%</td>
+        <td class="${openingCls}">${fk}:${fd}</td>
+        <td class="${mkCls}" title="${esc(mkTitle)}">${mkTotal > 0 ? mkTotal : '—'}</td>
+        <td class="${clCls}" title="${esc(clTitle)}">${clWins > 0 ? clWins : '—'}</td>
       </tr>
     `;
   };
 
-  if (state.groupMode === 'teams') {
-    const groups = [
-      { code: 'A', players: sortScoreboardPlayers(filtered.filter((p) => p.team === 'A')) },
-      { code: 'B', players: sortScoreboardPlayers(filtered.filter((p) => p.team === 'B')) },
-    ].filter((g) => g.players.length > 0);
+  const groups = [
+    { code: 'A', players: sortScoreboardPlayers(filtered.filter((p) => p.team === 'A')) },
+    { code: 'B', players: sortScoreboardPlayers(filtered.filter((p) => p.team === 'B')) },
+  ].filter((g) => g.players.length > 0);
 
-    dom['scoreboard-tbody'].innerHTML = groups
-      .map(
-        (g) =>
-          buildTeamGroupRowHtml(g.code, SCOREBOARD_COLUMNS.length) +
-          g.players.map((p) => renderRow(p, false)).join('')
-      )
-      .join('');
-  } else {
-    dom['scoreboard-tbody'].innerHTML = sortScoreboardPlayers(filtered)
-      .map((p) => renderRow(p, true))
-      .join('');
-  }
+  dom['scoreboard-tbody'].innerHTML = groups
+    .map(
+      (g) =>
+        buildTeamGroupRowHtml(g.code, SCOREBOARD_COLUMNS.length) +
+        g.players.map(renderRow).join('')
+    )
+    .join('');
 }
 
 // ============================================================================
@@ -1546,6 +1566,12 @@ function renderAimStats() {
   const renderRow = (entry, showTeamTag) => {
     const ttdCls = msSpeedClass(entry.avgTimeToDamageMs, 510, 680);
     const ttkCls = msSpeedClass(entry.avgTimeToKillMs, 650, 880);
+    const headAccCls = statPolarityClass(entry.headAccuracyPercent, 32.0, 18.0, 'val-strong');
+    const accCls = statPolarityClass(entry.accuracyPercent, 26.0, 16.0);
+    const hsKillCls = entry.headshotKillPercent !== null && entry.headshotKillPercent >= 55.0 ? 'stat-accent' : '';
+    const csCls = statPolarityClass(entry.counterStrafePercent, 82.0, 68.0);
+    const fbCls = statPolarityClass(entry.firstBulletAccuracyPercent, 38.0, 22.0);
+    const dpsCls = statPolarityClass(entry.avgDamagePerShot, 18.0, 10.0, 'val-strong');
     const shotTitle = `${entry.shotsHit} hits / ${entry.shotsFired} shots fired`;
     const headTitle = `${entry.headHits} head hits / ${entry.hitgroups.total} total hits`;
 
@@ -1563,12 +1589,12 @@ function renderAimStats() {
         <td>
           <span class="aim-ms-pill ${ttkCls}">${fmtMs(entry.avgTimeToKillMs)}</span>
         </td>
-        <td class="val-strong" title="${esc(headTitle)}">${fmtPct(entry.headAccuracyPercent, 1)}</td>
-        <td title="${esc(shotTitle)}">${fmtPct(entry.accuracyPercent, 1)}</td>
-        <td>${fmtPct(entry.headshotKillPercent, 0)}</td>
-        <td>${fmtPct(entry.counterStrafePercent, 1)}</td>
-        ${hasFirstBullet ? `<td>${fmtPct(entry.firstBulletAccuracyPercent, 1)}</td>` : ''}
-        <td class="val-strong">${entry.avgDamagePerShot !== null ? entry.avgDamagePerShot.toFixed(1) : '—'}</td>
+        <td class="${headAccCls}" title="${esc(headTitle)}">${fmtPct(entry.headAccuracyPercent, 1)}</td>
+        <td class="${accCls}" title="${esc(shotTitle)}">${fmtPct(entry.accuracyPercent, 1)}</td>
+        <td class="${hsKillCls}">${fmtPct(entry.headshotKillPercent, 0)}</td>
+        <td class="${csCls}">${fmtPct(entry.counterStrafePercent, 1)}</td>
+        ${hasFirstBullet ? `<td class="${fbCls}">${fmtPct(entry.firstBulletAccuracyPercent, 1)}</td>` : ''}
+        <td class="${dpsCls}">${entry.avgDamagePerShot !== null ? entry.avgDamagePerShot.toFixed(1) : '—'}</td>
         <td>${buildHitgroupBarHtml(entry)}</td>
       </tr>
     `;
@@ -1742,7 +1768,7 @@ function renderSelectedRound() {
         <button id="round-mvp-inspect-btn" class="round-mvp-btn" type="button" data-steam-id="${esc(r.mvpSteamId || '')}" title="Inspect Round MVP">
           <span class="section-label">Round MVP</span>
           <strong>${esc(r.mvpName)}</strong>
-          <span class="mono ${mvpCls === 'pos' ? 'text-pos' : mvpCls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(mvpSwing, 1, '%')}</span>
+          <span class="mono ${mvpCls === 'pos' ? (winnerSide === 'T' ? 'text-t' : 'text-ct') : mvpCls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(mvpSwing, 1, '%')}</span>
         </button>
       `
           : ''
@@ -1900,13 +1926,22 @@ function renderEventLedger(round) {
   dom['event-ledger'].innerHTML = events
     .map((ev, idx) => {
       const eType = normEventType(ev.eventType);
-      const actorSide = normSide(ev.actorSide) || 'CT';
+      const defaultSide = eType === 'bomb_planted' || eType === 'bomb_exploded' ? 'T' : 'CT';
+      const actorSide = normSide(ev.actorSide) || defaultSide;
       const targetSide = normSide(ev.targetSide) || (actorSide === 'CT' ? 'T' : 'CT');
       const probBefore = Math.round(normProb(ev.ctWinProbBefore) * 100);
       const probAfter = Math.round(normProb(ev.ctWinProbAfter) * 100);
       const actorSwing = num(ev.actorSwingPercent, 0);
       const targetSwing = num(ev.targetSwingPercent, 0);
       const sCls = swingClass(actorSwing);
+      const swingColorCls =
+        sCls === 'pos'
+          ? actorSide === 'T'
+            ? 'text-t'
+            : 'text-ct'
+          : sCls === 'neg'
+            ? 'text-neg'
+            : 'text-muted';
       const weapon = fmtWeapon(ev.weapon);
 
       const actorHtml = ev.actorName
@@ -1939,8 +1974,8 @@ function renderEventLedger(round) {
       const aliveText = `${num(ev.ctAliveBefore, 0)}v${num(ev.tAliveBefore, 0)}`;
       const tSec = Math.max(0, num(ev.timeSeconds, 0));
       const swingTitle = ev.targetName
-        ? `${ev.actorName || 'Actor'}: ${fmtSigned(actorSwing, 1, '%')} · ${ev.targetName}: ${fmtSigned(targetSwing, 1, '%')}`
-        : `Actor Round Swing: ${fmtSigned(actorSwing, 1, '%')}`;
+        ? `${ev.actorName || 'Actor'} (${actorSide}): ${fmtSigned(actorSwing, 1, '%')} · ${ev.targetName} (${targetSide}): ${fmtSigned(targetSwing, 1, '%')}`
+        : `${actorSide} Round Swing: ${fmtSigned(actorSwing, 1, '%')}`;
 
       return `
         <li class="ledger-row" data-event-index="${idx}" data-event-time="${tSec.toFixed(2)}">
@@ -1948,7 +1983,7 @@ function renderEventLedger(round) {
           <span class="ledger-alive" title="CT vs T alive before event">${aliveText}</span>
           <div class="ledger-desc">${actionHtml}</div>
           <span class="ledger-prob" title="CT Win Probability shift">${probBefore}% → ${probAfter}%</span>
-          <span class="ledger-swing ${sCls === 'pos' ? 'text-pos' : sCls === 'neg' ? 'text-neg' : 'text-muted'}" title="${esc(swingTitle)}">${fmtSigned(actorSwing, 1, '%')}</span>
+          <span class="ledger-swing ${swingColorCls}" title="${esc(swingTitle)}">${fmtSigned(actorSwing, 1, '%')}</span>
         </li>
       `;
     })
@@ -2151,6 +2186,10 @@ function renderPlayerDrawer(p) {
 
   const openingTotal = num(p.openingKills) + num(p.openingDeaths);
   const openingWinPct = openingTotal > 0 ? Math.round((num(p.openingKills) / openingTotal) * 100) : 0;
+  const kdRatioCls = statPolarityClass(p.kdRatio, 1.2, 0.85);
+  const adrCls = statPolarityClass(p.adr, 85.0, 60.0);
+  const kastCls = statPolarityClass(p.kastPercent, 78.0, 60.0);
+  const openCls = num(p.openingKills) > num(p.openingDeaths) ? 'stat-pos' : num(p.openingKills) < num(p.openingDeaths) ? 'stat-neg' : '';
   const mk = p.multiKills || {};
   const cl = p.clutches || {};
 
@@ -2181,17 +2220,17 @@ function renderPlayerDrawer(p) {
       <div class="telemetry-grid">
         <div class="telemetry-cell">
           <span class="telemetry-kicker">K/D Ratio</span>
-          <span class="telemetry-val">${num(p.kdRatio).toFixed(2)}</span>
+          <span class="telemetry-val ${kdRatioCls}">${num(p.kdRatio).toFixed(2)}</span>
           <span class="telemetry-sub">KPR ${num(p.kpr).toFixed(2)} · DPR ${num(p.dpr).toFixed(2)}</span>
         </div>
         <div class="telemetry-cell">
           <span class="telemetry-kicker">ADR / Damage</span>
-          <span class="telemetry-val">${num(p.adr).toFixed(1)}</span>
+          <span class="telemetry-val ${adrCls}">${num(p.adr).toFixed(1)}</span>
           <span class="telemetry-sub">${intFmt.format(Math.round(num(p.damage)))} total dmg</span>
         </div>
         <div class="telemetry-cell">
           <span class="telemetry-kicker">KAST / HS%</span>
-          <span class="telemetry-val">${num(p.kastPercent).toFixed(1)}%</span>
+          <span class="telemetry-val ${kastCls}">${num(p.kastPercent).toFixed(1)}%</span>
           <span class="telemetry-sub">${num(p.headshots)} HS (${Math.round(num(p.hsPercent))}%)</span>
         </div>
         <div class="telemetry-cell">
@@ -2206,7 +2245,7 @@ function renderPlayerDrawer(p) {
         </div>
         <div class="telemetry-cell">
           <span class="telemetry-kicker">Opening Duels</span>
-          <span class="telemetry-val">${num(p.openingKills)} : ${num(p.openingDeaths)}</span>
+          <span class="telemetry-val ${openCls}">${num(p.openingKills)} : ${num(p.openingDeaths)}</span>
           <span class="telemetry-sub">${openingTotal > 0 ? `${openingWinPct}% success` : 'No opening duels'}</span>
         </div>
         <div class="telemetry-cell">
@@ -2494,16 +2533,6 @@ function bindEvents() {
     renderScoreboard();
   });
 
-  dom['group-mode-toggle'].addEventListener('click', (evt) => {
-    const btn = evt.target.closest('button[data-group]');
-    if (!btn) return;
-    state.groupMode = btn.dataset.group;
-    dom['group-mode-toggle'].querySelectorAll('.seg-btn').forEach((el) => {
-      el.classList.toggle('active', el.dataset.group === state.groupMode);
-    });
-    renderScoreboard();
-  });
-
   dom['player-search-input'].addEventListener('input', (evt) => {
     state.searchQuery = evt.target.value;
     renderScoreboard();
@@ -2612,8 +2641,9 @@ function bindEvents() {
 
     const side = normSide(r.winnerSide) || 'CT';
     const reason = normEndReason(r.endReason);
+    const sideTextCls = side === 'T' ? 'text-t' : 'text-ct';
     const mvpPart = r.mvpName
-      ? `MVP: ${esc(r.mvpName)} (${fmtSigned(r.mvpSwingPercent, 1, '%')})`
+      ? `MVP: ${esc(r.mvpName)} (<span class="mono ${sideTextCls}">${fmtSigned(r.mvpSwingPercent, 1, '%')}</span>)`
       : esc(teamDisplayName(r.winner));
 
     showTooltip(
