@@ -2115,6 +2115,108 @@ code {
   min-width: 0;
 }
 
+.replay-control-meter {
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.replay-control-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.replay-control-nums {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.mc-ct-val {
+  color: var(--ct);
+}
+
+.mc-mid-val {
+  color: #a855f7;
+  font-size: 10.5px;
+}
+
+.mc-t-val {
+  color: var(--t);
+}
+
+.replay-control-bar {
+  display: flex;
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.mc-seg {
+  height: 100%;
+  transition: width 120ms linear;
+}
+
+.mc-seg.ct {
+  background: var(--ct);
+}
+
+.mc-seg.contested {
+  background: #a855f7;
+}
+
+.mc-seg.neutral {
+  background: transparent;
+}
+
+.mc-seg.t {
+  background: var(--t);
+}
+
+.replay-control-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.mc-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mc-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.mc-swatch.ct {
+  background: var(--ct);
+}
+
+.mc-swatch.contested {
+  background: #a855f7;
+}
+
+.mc-swatch.t {
+  background: var(--t);
+}
+
 .replay-team-block {
   display: flex;
   flex-direction: column;

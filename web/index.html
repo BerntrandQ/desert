@@ -314,6 +314,7 @@
           </div>
 
           <div id="replay-overlay-toggles" class="replay-toggles" role="group" aria-label="Radar overlay toggles">
+            <button class="replay-toggle active" type="button" data-layer="control" aria-pressed="true" title="Toggle live CT vs T map control territory overlay">Control</button>
             <button class="replay-toggle active" type="button" data-layer="names" aria-pressed="true">Names</button>
             <button class="replay-toggle active" type="button" data-layer="cones" aria-pressed="true">Cones</button>
             <button class="replay-toggle active" type="button" data-layer="utility" aria-pressed="true">Utility</button>
@@ -382,6 +383,28 @@
           </div>
 
           <aside class="replay-roster-hud" aria-label="Live CT and T team rosters">
+            <div id="replay-control-meter" class="replay-control-meter" aria-label="Live map control split">
+              <div class="replay-control-head">
+                <span class="section-label">Map Control</span>
+                <div class="replay-control-nums mono">
+                  <span id="replay-mc-ct-pct" class="mc-ct-val">0%</span>
+                  <span id="replay-mc-contested-pct" class="mc-mid-val hidden" title="Contested territory"></span>
+                  <span id="replay-mc-t-pct" class="mc-t-val">0%</span>
+                </div>
+              </div>
+              <div class="replay-control-bar" role="img" aria-label="CT vs T map control distribution">
+                <span id="replay-mc-bar-ct" class="mc-seg ct" style="width:0%"></span>
+                <span id="replay-mc-bar-contested" class="mc-seg contested" style="width:0%"></span>
+                <span id="replay-mc-bar-neutral" class="mc-seg neutral" style="width:100%"></span>
+                <span id="replay-mc-bar-t" class="mc-seg t" style="width:0%"></span>
+              </div>
+              <div class="replay-control-legend">
+                <span class="mc-leg-item"><span class="mc-swatch ct"></span>CT</span>
+                <span class="mc-leg-item"><span class="mc-swatch contested"></span>Contested</span>
+                <span class="mc-leg-item"><span class="mc-swatch t"></span>T</span>
+              </div>
+            </div>
+
             <div class="replay-team-block">
               <div class="replay-team-head">
                 <span class="replay-team-label">

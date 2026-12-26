@@ -934,6 +934,14 @@
       tAlive: document.getElementById('replay-t-alive'),
       rosterCt: document.getElementById('replay-roster-ct'),
       rosterT: document.getElementById('replay-roster-t'),
+      controlMeter: document.getElementById('replay-control-meter'),
+      mcCtPct: document.getElementById('replay-mc-ct-pct'),
+      mcContestedPct: document.getElementById('replay-mc-contested-pct'),
+      mcTPct: document.getElementById('replay-mc-t-pct'),
+      mcBarCt: document.getElementById('replay-mc-bar-ct'),
+      mcBarContested: document.getElementById('replay-mc-bar-contested'),
+      mcBarNeutral: document.getElementById('replay-mc-bar-neutral'),
+      mcBarT: document.getElementById('replay-mc-bar-t'),
     };
 
     if (!els.canvas) {
@@ -943,6 +951,21 @@
     const ctx = els.canvas.getContext('2d');
     const bgCacheCanvas = document.createElement('canvas');
     const bgCacheCtx = bgCacheCanvas.getContext('2d');
+
+    // Offscreen 96x96 grid for fast, wall-clipped Map Control territory rendering
+    const MC_GRID = 96;
+    const mcCanvas = document.createElement('canvas');
+    mcCanvas.width = MC_GRID;
+    mcCanvas.height = MC_GRID;
+    const mcCtx = mcCanvas.getContext('2d');
+    const mcImageData = mcCtx.createImageData(MC_GRID, MC_GRID);
+
+    const mcMaskCanvas = document.createElement('canvas');
+    mcMaskCanvas.width = MC_GRID;
+    mcMaskCanvas.height = MC_GRID;
+    const mcMaskCtx = mcMaskCanvas.getContext('2d', { willReadFrequently: true });
+    const mcMaskCache = new Map();
+
     let palette = readThemePalette();
 
     const viewer = {
@@ -968,6 +991,7 @@
       lastBracketIdx: 0,
 
       layers: {
+        control: true,
         names: true,
         cones: true,
         utility: true,
@@ -981,6 +1005,10 @@
       lastPhaseKey: '',
       lastClockText: '',
       lastKillfeedKey: '',
+      lastMcKey: '',
+      lastMcTime: -999,
+      mcDirty: true,
+      mcStats: { ct: 0, t: 0, contested: 0, neutral: 100 },
       bgCacheKey: '',
 
       canvasCssW: 0,
@@ -1255,6 +1283,7 @@
       const radarImg = assetKey
         ? requestRadarImage(assetKey, () => {
             viewer.bgCacheKey = '';
+            viewer.mcDirty = true;
             renderFrame();
           })
         : null;
@@ -1414,6 +1443,303 @@
     function drawMapBackground(vp) {
       ensureBackgroundCache(vp);
       ctx.drawImage(bgCacheCanvas, 0, 0, vp.w, vp.h);
+    }
+
+    // ------------------------------------------------------------------------
+    // Map Control Visualization (Playable-Mask Clipped & Wall-Aware Territory)
+    // ------------------------------------------------------------------------
+
+    function getPlayableMask() {
+      const assetKey = getRadarAssetKey();
+      const radarImg = assetKey ? RADAR_IMAGE_CACHE.get(assetKey) : null;
+      const loadedImg = radarImg && radarImg.status === 'loaded' ? radarImg.img : null;
+      const proj = viewer.projector;
+      const modeTag = loadedImg ? `img:${assetKey}` : proj?.layout ? `vec:${proj.mapKey}` : 'auto';
+
+      const cached = mcMaskCache.get(modeTag);
+      if (cached) return cached;
+
+      mcMaskCtx.clearRect(0, 0, MC_GRID, MC_GRID);
+      if (loadedImg) {
+        mcMaskCtx.drawImage(loadedImg, 0, 0, MC_GRID, MC_GRID);
+      } else if (proj?.layout?.floors) {
+        mcMaskCtx.save();
+        mcMaskCtx.scale(MC_GRID / MAP_SIZE, MC_GRID / MAP_SIZE);
+        mcMaskCtx.fillStyle = '#ffffff';
+        for (const f of proj.layout.floors) {
+          drawRoundedRect(mcMaskCtx, f[0], f[1], f[2], f[3], 9);
+          mcMaskCtx.fill();
+        }
+        mcMaskCtx.restore();
+      } else {
+        mcMaskCtx.fillStyle = '#ffffff';
+        const pad = Math.round(MC_GRID * 0.1);
+        mcMaskCtx.fillRect(pad, pad, MC_GRID - pad * 2, MC_GRID - pad * 2);
+      }
+
+      const imgData = mcMaskCtx.getImageData(0, 0, MC_GRID, MC_GRID).data;
+      const grid = new Uint8Array(MC_GRID * MC_GRID);
+      const cellBuf = [];
+      const cellSize = MAP_SIZE / MC_GRID;
+
+      for (let gy = 0; gy < MC_GRID; gy += 1) {
+        const my = Math.round((gy + 0.5) * cellSize);
+        for (let gx = 0; gx < MC_GRID; gx += 1) {
+          const idx = gy * MC_GRID + gx;
+          if (imgData[idx * 4 + 3] >= 32) {
+            grid[idx] = 1;
+            cellBuf.push(gx, gy, Math.round((gx + 0.5) * cellSize), my);
+          }
+        }
+      }
+
+      const entry = {
+        key: modeTag,
+        grid,
+        cells: Int16Array.from(cellBuf),
+        count: cellBuf.length / 4,
+      };
+      mcMaskCache.set(modeTag, entry);
+      return entry;
+    }
+
+    function computeMapControl(t, sampledPlayers) {
+      const mask = getPlayableMask();
+      const data = mcImageData.data;
+      data.fill(0);
+
+      if (mask.count === 0) {
+        viewer.mcStats = { ct: 0, t: 0, contested: 0, neutral: 100 };
+        mcCtx.putImageData(mcImageData, 0, 0);
+        return;
+      }
+
+      const proj = viewer.projector;
+      const lowerZ = proj?.lowerZ ?? null;
+      const viewingLower = proj?.hasLower && viewer.mapLevel === 'lower';
+      const invCell = MC_GRID / MAP_SIZE;
+
+      // Project alive players into 1024x1024 map space once
+      const actors = [];
+      for (const p of sampledPlayers) {
+        if (!p.alive) continue;
+        const m = proj.toMap(p.x, p.y);
+        const rad = (-p.yawDeg * Math.PI) / 180;
+        let floorWeight = 1.0;
+        if (lowerZ !== null && proj.hasLower) {
+          const isPlayerLower = p.z < lowerZ;
+          if (isPlayerLower !== viewingLower) {
+            floorWeight = 0.25;
+          }
+        }
+        actors.push({
+          mx: m.x,
+          my: m.y,
+          gx: clamp(Math.floor(m.x * invCell), 0, MC_GRID - 1),
+          gy: clamp(Math.floor(m.y * invCell), 0, MC_GRID - 1),
+          dirX: Math.cos(rad),
+          dirY: Math.sin(rad),
+          isCt: p.side === 'CT',
+          scoped: p.scoped,
+          weight: floorWeight,
+        });
+      }
+
+      // Collect active utility denials (molotov/fire denies space; smoke dampens vision control)
+      const utilMods = [];
+      if (viewer.utilities.length > 0) {
+        for (const u of viewer.utilities) {
+          const kind = String(u.kind || '').toLowerCase();
+          if (kind !== 'smoke' && kind !== 'molotov' && kind !== 'incendiary' && kind !== 'fire') {
+            continue;
+          }
+          const startT = Number(u.startT) || 0;
+          const endT = Number(u.endT) || startT;
+          if (t < startT || t > endT) continue;
+          const m = proj.toMap(u.x, u.y);
+          const isFire = kind !== 'smoke';
+          utilMods.push({
+            mx: m.x,
+            my: m.y,
+            r2: isFire ? 42 * 42 : 46 * 46,
+            mult: isFire ? 0.28 : 0.62,
+          });
+        }
+      }
+
+      const R_MAX = 240;
+      const R_MAX_SQ = R_MAX * R_MAX;
+      const INV_2_SIGMA_SQ = 1 / (2 * 108 * 108);
+      const grid = mask.grid;
+      const cells = mask.cells;
+      const cellCount = mask.count;
+      const nActors = actors.length;
+      const nUtils = utilMods.length;
+
+      const isDark = palette.isDark;
+      const ctR = isDark ? 59 : 37;
+      const ctG = isDark ? 130 : 99;
+      const ctB = isDark ? 246 : 235;
+      const tR = isDark ? 245 : 217;
+      const tG = isDark ? 158 : 119;
+      const tB = isDark ? 11 : 6;
+      const cR = 168;
+      const cG = 85;
+      const cB = 247;
+      const maxAlpha = isDark ? 106 : 88;
+
+      let ctCells = 0;
+      let tCells = 0;
+      let contestedCells = 0;
+
+      for (let i = 0; i < cellCount; i += 1) {
+        const base = i * 4;
+        const gx = cells[base];
+        const gy = cells[base + 1];
+        const mx = cells[base + 2];
+        const my = cells[base + 3];
+
+        let ctScore = 0;
+        let tScore = 0;
+
+        for (let a = 0; a < nActors; a += 1) {
+          const ac = actors[a];
+          const dx = mx - ac.mx;
+          const dy = my - ac.my;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > R_MAX_SQ) continue;
+
+          // 3-sample midpoint wall check against playable mask so control stays inside corridors
+          let blocked = 0;
+          if (d2 > 500) {
+            const x1 = (ac.gx + ((gx - ac.gx) >> 2));
+            const y1 = (ac.gy + ((gy - ac.gy) >> 2));
+            const x2 = (ac.gx + gx) >> 1;
+            const y2 = (ac.gy + gy) >> 1;
+            const x3 = (gx - ((gx - ac.gx) >> 2));
+            const y3 = (gy - ((gy - ac.gy) >> 2));
+            if (grid[y1 * MC_GRID + x1] === 0) blocked += 1;
+            if (grid[y2 * MC_GRID + x2] === 0) blocked += 1;
+            if (grid[y3 * MC_GRID + x3] === 0) blocked += 1;
+          }
+          const wallMult = blocked === 0 ? 1.0 : blocked === 1 ? 0.42 : 0.09;
+
+          const spatial = Math.exp(-d2 * INV_2_SIGMA_SQ);
+          let dirMult = 1.0;
+          if (d2 > 16) {
+            const invD = 1 / Math.sqrt(d2);
+            const dot = (dx * ac.dirX + dy * ac.dirY) * invD;
+            const fwd = dot > 0 ? dot : 0;
+            dirMult = ac.scoped ? 0.72 + 0.90 * fwd * fwd : 0.78 + 0.52 * fwd;
+          }
+
+          const inf = spatial * dirMult * wallMult * ac.weight;
+          if (ac.isCt) {
+            ctScore += inf;
+          } else {
+            tScore += inf;
+          }
+        }
+
+        if (nUtils > 0 && (ctScore > 0 || tScore > 0)) {
+          let uMult = 1.0;
+          for (let u = 0; u < nUtils; u += 1) {
+            const um = utilMods[u];
+            const ux = mx - um.mx;
+            const uy = my - um.my;
+            if (ux * ux + uy * uy <= um.r2 && um.mult < uMult) {
+              uMult = um.mult;
+            }
+          }
+          if (uMult < 1.0) {
+            ctScore *= uMult;
+            tScore *= uMult;
+          }
+        }
+
+        const total = ctScore + tScore;
+        if (total < 0.14) continue;
+
+        const diff = (ctScore - tScore) / total;
+        const strength = clamp((total - 0.14) / 0.86, 0, 1);
+        const pxOff = (gy * MC_GRID + gx) * 4;
+
+        if (diff > 0.18) {
+          ctCells += 1;
+          const alpha = Math.round(strength * (0.28 + 0.72 * diff) * maxAlpha);
+          data[pxOff] = ctR;
+          data[pxOff + 1] = ctG;
+          data[pxOff + 2] = ctB;
+          data[pxOff + 3] = alpha;
+        } else if (diff < -0.18) {
+          tCells += 1;
+          const alpha = Math.round(strength * (0.28 + 0.72 * -diff) * maxAlpha);
+          data[pxOff] = tR;
+          data[pxOff + 1] = tG;
+          data[pxOff + 2] = tB;
+          data[pxOff + 3] = alpha;
+        } else if (total >= 0.28) {
+          contestedCells += 1;
+          const clash = 1 - Math.abs(diff) / 0.18;
+          const alpha = Math.round(strength * (0.45 + 0.55 * clash) * maxAlpha * 0.92);
+          data[pxOff] = cR;
+          data[pxOff + 1] = cG;
+          data[pxOff + 2] = cB;
+          data[pxOff + 3] = alpha;
+        }
+      }
+
+      mcCtx.putImageData(mcImageData, 0, 0);
+
+      const ctPct = Math.round((ctCells / cellCount) * 100);
+      const tPct = Math.round((tCells / cellCount) * 100);
+      const contestedPct = Math.round((contestedCells / cellCount) * 100);
+      const neutralPct = Math.max(0, 100 - ctPct - tPct - contestedPct);
+      viewer.mcStats = { ct: ctPct, t: tPct, contested: contestedPct, neutral: neutralPct };
+    }
+
+    function drawMapControl(vp, t, sampledPlayers) {
+      if (!viewer.layers.control) return;
+      if (viewer.mcDirty || Math.abs(t - viewer.lastMcTime) >= 0.05) {
+        computeMapControl(t, sampledPlayers);
+        viewer.lastMcTime = t;
+        viewer.mcDirty = false;
+      }
+
+      ctx.save();
+      drawRoundedRect(ctx, vp.ox, vp.oy, vp.size, vp.size, 10);
+      ctx.clip();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(mcCanvas, vp.ox, vp.oy, vp.size, vp.size);
+      ctx.restore();
+    }
+
+    function updateMapControlHud() {
+      if (!els.controlMeter) return;
+      const active = Boolean(viewer.layers.control && viewer.replay);
+      els.controlMeter.classList.toggle('hidden', !active);
+      if (!active) return;
+
+      const s = viewer.mcStats;
+      const key = `${s.ct}|${s.contested}|${s.t}`;
+      if (viewer.lastMcKey === key) return;
+      viewer.lastMcKey = key;
+
+      if (els.mcCtPct) els.mcCtPct.textContent = `${s.ct}%`;
+      if (els.mcTPct) els.mcTPct.textContent = `${s.t}%`;
+      if (els.mcContestedPct) {
+        if (s.contested >= 2) {
+          els.mcContestedPct.textContent = `${s.contested}%`;
+          els.mcContestedPct.classList.remove('hidden');
+        } else {
+          els.mcContestedPct.classList.add('hidden');
+        }
+      }
+      if (els.mcBarCt) els.mcBarCt.style.width = `${s.ct}%`;
+      if (els.mcBarContested) els.mcBarContested.style.width = `${s.contested}%`;
+      if (els.mcBarNeutral) els.mcBarNeutral.style.width = `${s.neutral}%`;
+      if (els.mcBarT) els.mcBarT.style.width = `${s.t}%`;
     }
 
     function mapToCanvas(vp, worldX, worldY) {
@@ -2359,6 +2685,7 @@
       const vp = getViewport();
 
       drawMapBackground(vp);
+      drawMapControl(vp, t, sampledPlayers);
       drawUtilities(vp, t);
       drawKillsAndTrails(vp, t);
       drawBomb(vp, t, bomb);
@@ -2368,6 +2695,7 @@
       ctx.restore();
 
       updateKillfeedHud(t);
+      updateMapControlHud();
       updateRosterHud(sampledPlayers, bomb);
       updateScrubberAndClock();
       onTimeUpdate(t, viewer.duration);
@@ -2389,6 +2717,7 @@
       viewer.currentTime += dtSec * viewer.speed;
       if (viewer.currentTime >= viewer.duration) {
         viewer.currentTime = viewer.duration;
+        viewer.mcDirty = true;
         renderFrame();
         pause();
         return;
@@ -2411,6 +2740,7 @@
       if (viewer.currentTime >= viewer.duration - 0.05) {
         viewer.currentTime = 0;
         viewer.lastBracketIdx = 0;
+        viewer.mcDirty = true;
       }
       if (viewer.playing) return;
       viewer.playing = true;
@@ -2440,6 +2770,7 @@
     function seek(timeSeconds) {
       if (!viewer.replay) return;
       viewer.currentTime = clamp(Number(timeSeconds) || 0, 0, viewer.duration);
+      viewer.mcDirty = true;
       renderFrame();
     }
 
@@ -2447,6 +2778,7 @@
       if (!viewer.replay) return;
       viewer.currentTime = 0;
       viewer.lastBracketIdx = 0;
+      viewer.mcDirty = true;
       renderFrame();
       play();
     }
@@ -2467,6 +2799,8 @@
       if (viewer.mapLevel === next) return;
       viewer.mapLevel = next;
       viewer.bgCacheKey = '';
+      viewer.mcDirty = true;
+      viewer.lastMcKey = '';
       if (els.levelToggle) {
         els.levelToggle.querySelectorAll('.replay-level-btn').forEach((btn) => {
           btn.classList.toggle('active', btn.dataset.level === next);
@@ -2488,6 +2822,7 @@
     function refreshTheme() {
       palette = readThemePalette();
       viewer.bgCacheKey = '';
+      viewer.mcDirty = true;
       if (viewer.replay) {
         renderFrame();
       }
@@ -2514,6 +2849,9 @@
       viewer.lastPhaseKey = '';
       viewer.lastClockText = '';
       viewer.lastKillfeedKey = '';
+      viewer.lastMcKey = '';
+      viewer.lastMcTime = -999;
+      viewer.mcDirty = true;
       viewer.bgCacheKey = '';
       if (els.killfeed) els.killfeed.innerHTML = '';
       updateSpotlightBar();
@@ -2541,6 +2879,7 @@
         els.body?.classList.add('hidden');
         els.phaseBadge?.classList.add('hidden');
         els.levelToggle?.classList.add('hidden');
+        els.controlMeter?.classList.add('hidden');
         if (els.mapBadge) {
           els.mapBadge.textContent = mapName || '—';
         }
@@ -2650,6 +2989,10 @@
       viewer.layers[layer] = !viewer.layers[layer];
       btn.classList.toggle('active', viewer.layers[layer]);
       btn.setAttribute('aria-pressed', viewer.layers[layer] ? 'true' : 'false');
+      if (layer === 'control') {
+        viewer.mcDirty = true;
+        viewer.lastMcKey = '';
+      }
       renderFrame();
     });
 
