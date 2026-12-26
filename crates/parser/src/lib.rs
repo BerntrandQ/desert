@@ -335,13 +335,20 @@ pub fn parse_demo_bytes(bytes: &[u8], filename: &str) -> Result<ParsedMatch, Par
         .map(|evs| extract_utility_events(&evs, tickrate))
         .unwrap_or_default();
 
-    // Only query velocity on ticks where a live competitive firearm shot occurred.
-    let mut shot_ticks: HashSet<i32> = HashSet::with_capacity(events.shots.len().min(4096));
+    // Query velocity on both `shot.tick` and `shot.tick - 1` for live-round firearm shots
+    // (before `end_tick`) so CS2 subtick counter-strafes aren't penalized by post-click acceleration.
+    let mut shot_ticks: HashSet<i32> = HashSet::with_capacity((events.shots.len() * 2).min(8192));
     for s in &events.shots {
-        if find_round_index(&comp_rounds, s.tick).is_some()
-            && is_firearm_weapon(&normalize_weapon_name(&s.weapon))
-        {
-            shot_ticks.insert(s.tick);
+        if let Some(r_idx) = find_round_index(&comp_rounds, s.tick) {
+            let round = &comp_rounds[r_idx];
+            let is_post_round =
+                round.end_tick > round.freeze_end_tick && s.tick > round.end_tick;
+            if !is_post_round && is_firearm_weapon(&normalize_weapon_name(&s.weapon)) {
+                shot_ticks.insert(s.tick);
+                if s.tick > round.freeze_end_tick {
+                    shot_ticks.insert(s.tick - 1);
+                }
+            }
         }
     }
 
@@ -1567,5 +1574,105 @@ mod tests {
         assert_eq!((k1.vx, k1.vy), (-500, -1401));
         assert_eq!(k1.weapon, "awp");
         assert!(!k1.headshot);
+    }
+
+    #[test]
+    fn subtick_shot_kinematics_prefers_grounded_and_lower_velocity() {
+        use crate::normalize::resolve_subtick_shot_kinematics;
+
+        let mut map: HashMap<(i32, u64), ShotKinematics> = HashMap::new();
+
+        // Case 1: Both grounded, tick - 1 has lower velocity (counter-strafed before accelerating).
+        map.insert(
+            (999, 101),
+            ShotKinematics {
+                velocity_2d: Some(24.0),
+                on_ground: Some(true),
+            },
+        );
+        map.insert(
+            (1000, 101),
+            ShotKinematics {
+                velocity_2d: Some(115.0),
+                on_ground: Some(true),
+            },
+        );
+        let k1 = resolve_subtick_shot_kinematics(&map, 1000, 101);
+        assert_eq!(k1.velocity_2d, Some(24.0));
+        assert_eq!(k1.on_ground, Some(true));
+
+        // Case 2: Both grounded, current tick has lower velocity (finished decelerating on shot tick).
+        map.insert(
+            (1999, 101),
+            ShotKinematics {
+                velocity_2d: Some(130.0),
+                on_ground: Some(true),
+            },
+        );
+        map.insert(
+            (2000, 101),
+            ShotKinematics {
+                velocity_2d: Some(18.0),
+                on_ground: Some(true),
+            },
+        );
+        let k2 = resolve_subtick_shot_kinematics(&map, 2000, 101);
+        assert_eq!(k2.velocity_2d, Some(18.0));
+        assert_eq!(k2.on_ground, Some(true));
+
+        // Case 3: Grounded preferred over airborne even if airborne has smaller horizontal velocity.
+        map.insert(
+            (2999, 101),
+            ShotKinematics {
+                velocity_2d: Some(60.0),
+                on_ground: Some(true),
+            },
+        );
+        map.insert(
+            (3000, 101),
+            ShotKinematics {
+                velocity_2d: Some(10.0),
+                on_ground: Some(false),
+            },
+        );
+        let k3 = resolve_subtick_shot_kinematics(&map, 3000, 101);
+        assert_eq!(k3.velocity_2d, Some(60.0));
+        assert_eq!(k3.on_ground, Some(true));
+
+        // Case 4: Grounded on current tick preferred over airborne on previous tick.
+        map.insert(
+            (3999, 101),
+            ShotKinematics {
+                velocity_2d: Some(5.0),
+                on_ground: Some(false),
+            },
+        );
+        map.insert(
+            (4000, 101),
+            ShotKinematics {
+                velocity_2d: Some(50.0),
+                on_ground: Some(true),
+            },
+        );
+        let k4 = resolve_subtick_shot_kinematics(&map, 4000, 101);
+        assert_eq!(k4.velocity_2d, Some(50.0));
+        assert_eq!(k4.on_ground, Some(true));
+
+        // Case 5: Single-tick fallback (only tick - 1 present or only tick present).
+        map.insert(
+            (4999, 101),
+            ShotKinematics {
+                velocity_2d: Some(33.0),
+                on_ground: Some(true),
+            },
+        );
+        let k5 = resolve_subtick_shot_kinematics(&map, 5000, 101);
+        assert_eq!(k5.velocity_2d, Some(33.0));
+        assert_eq!(k5.on_ground, Some(true));
+
+        // Case 6: Neither tick present -> default (None, None).
+        let k6 = resolve_subtick_shot_kinematics(&map, 6000, 101);
+        assert_eq!(k6.velocity_2d, None);
+        assert_eq!(k6.on_ground, None);
     }
 }

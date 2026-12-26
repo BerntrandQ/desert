@@ -607,6 +607,10 @@ pub struct PlayerAimStats {
     pub shots_hit: u32,
     /// Overall shot accuracy percentage (`shots_hit / shots_fired * 100`).
     pub accuracy_percent: f64,
+    /// Enemy-spotted combat shot accuracy percentage (excludes smoke spam, wallbang
+    /// probes, and empty-angle prefires). `None` when spotting telemetry is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spotted_accuracy_percent: Option<f64>,
     /// Total landed firearm hits on the head or neck hitgroup.
     pub head_hits: u32,
     /// Head accuracy percentage (`head_hits / total_body_hits * 100`).
@@ -833,6 +837,7 @@ mod tests {
                 shots_fired: 320,
                 shots_hit: 96,
                 accuracy_percent: 30.0,
+                spotted_accuracy_percent: Some(38.4),
                 head_hits: 31,
                 head_accuracy_percent: 32.3,
                 headshot_kill_percent: 52.0,
@@ -925,6 +930,7 @@ mod tests {
         assert_eq!(value["aimStats"][0]["shotsFired"], 320);
         assert_eq!(value["aimStats"][0]["shotsHit"], 96);
         assert_eq!(value["aimStats"][0]["accuracyPercent"], 30.0);
+        assert_eq!(value["aimStats"][0]["spottedAccuracyPercent"], 38.4);
         assert_eq!(value["aimStats"][0]["headHits"], 31);
         assert_eq!(value["aimStats"][0]["headAccuracyPercent"], 32.3);
         assert_eq!(value["aimStats"][0]["headshotKillPercent"], 52.0);
@@ -948,13 +954,20 @@ mod tests {
             serde_json::from_value(value.clone()).expect("deserialize MatchAnalysis");
         assert_eq!(roundtrip, analysis);
 
-        // Legacy stored JSON without ctStats/tStats must deserialize cleanly with None.
+        // Legacy stored JSON without ctStats/tStats or spottedAccuracyPercent must deserialize cleanly with None.
         let p_obj = value["players"][0].as_object_mut().unwrap();
         p_obj.remove("ctStats");
         p_obj.remove("tStats");
+        let aim_obj = value["aimStats"][0].as_object_mut().unwrap();
+        aim_obj.remove("spottedAccuracyPercent");
         let legacy: MatchAnalysis =
             serde_json::from_value(value).expect("deserialize legacy MatchAnalysis");
         assert!(legacy.players[0].ct_stats.is_none());
         assert!(legacy.players[0].t_stats.is_none());
+        assert!(legacy.aim_stats[0].spotted_accuracy_percent.is_none());
+
+        // When spotted_accuracy_percent is None, serialization omits spottedAccuracyPercent.
+        let legacy_val = serde_json::to_value(&legacy).expect("serialize legacy MatchAnalysis");
+        assert!(legacy_val["aimStats"][0].get("spottedAccuracyPercent").is_none());
     }
 }

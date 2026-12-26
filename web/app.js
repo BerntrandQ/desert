@@ -4,6 +4,8 @@
 // ============================================================================
 
 const THEME_STORAGE_KEY = 'desert-theme';
+const ROUND_DURATION_SECONDS = 115.0;
+const C4_TIMER_SECONDS = 40.0;
 
 // ============================================================================
 // 1. Column Specifications, Hitgroups & Plain-English Metric Tooltips
@@ -109,7 +111,7 @@ const AIM_COLUMNS = [
     key: 'accuracyPercent',
     label: 'Accuracy',
     defaultDir: 'desc',
-    tip: 'Percentage of total firearm shots fired that hit an enemy.',
+    tip: 'Enemy-spotted combat firearm accuracy (excludes smoke spam and post-round shots; falls back to all live shots if spot telemetry is unavailable).',
   },
   {
     key: 'headshotKillPercent',
@@ -121,19 +123,19 @@ const AIM_COLUMNS = [
     key: 'counterStrafePercent',
     label: 'Counter-Strafe',
     defaultDir: 'desc',
-    tip: 'Percentage of firearm shots fired at accurate low movement speed (properly counter-strafed).',
+    tip: 'Percentage of rifle and sniper shots in combat fired at accurate low movement speed (excludes run-and-gun SMGs, pistols, and shotguns).',
   },
   {
     key: 'firstBulletAccuracyPercent',
     label: '1st Bullet',
     defaultDir: 'desc',
-    tip: 'Percentage of burst-opening shots that hit an enemy.',
+    tip: 'Percentage of combat burst-opening shots that hit an enemy (excludes smoke spam and blind prefires).',
   },
   {
     key: 'avgDamagePerShot',
     label: 'DMG / Shot',
     defaultDir: 'desc',
-    tip: 'Average effective health damage dealt per firearm shot fired.',
+    tip: 'Average effective health damage dealt per combat firearm shot (excludes smoke spam and post-round shots).',
   },
   {
     key: 'hitgroupHead',
@@ -390,6 +392,36 @@ function fmtClock(seconds) {
   const mins = Math.floor(s / 60);
   const rem = s % 60;
   return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+function getRoundPlantTime(round) {
+  const events = Array.isArray(round?.events) ? round.events : [];
+  let earliest = null;
+  for (const ev of events) {
+    if (normEventType(ev.eventType) === 'bomb_planted') {
+      const t = Math.max(0, num(ev.timeSeconds, 0));
+      if (earliest === null || t < earliest) {
+        earliest = t;
+      }
+    }
+  }
+  return earliest;
+}
+
+function fmtRoundCountdown(elapsedSec) {
+  return fmtClock(Math.max(0, Math.ceil(ROUND_DURATION_SECONDS - Math.max(0, num(elapsedSec, 0)) - 1e-6)));
+}
+
+function fmtBombCountdown(elapsedSincePlant) {
+  return fmtClock(Math.max(0, Math.ceil(C4_TIMER_SECONDS - Math.max(0, num(elapsedSincePlant, 0)) - 1e-6)));
+}
+
+function fmtChartClock(elapsedSec, plantTime) {
+  const t = Math.max(0, num(elapsedSec, 0));
+  if (plantTime !== null && plantTime !== undefined && t >= plantTime - 1e-6) {
+    return `C4 ${fmtBombCountdown(t - plantTime)}`;
+  }
+  return fmtRoundCountdown(t);
 }
 
 function fmtDuration(seconds) {
@@ -650,6 +682,7 @@ function normalizeAimEntry(raw, playerFallback) {
     shotsHit: num(raw.shotsHit, 0),
     headHits: num(raw.headHits, head),
     accuracyPercent: nullableNum(raw.accuracyPercent),
+    spottedAccuracyPercent: nullableNum(raw.spottedAccuracyPercent),
     headAccuracyPercent: nullableNum(raw.headAccuracyPercent),
     headshotKillPercent: nullableNum(raw.headshotKillPercent),
     avgTimeToDamageMs: nullableNum(raw.avgTimeToDamageMs),
@@ -1694,7 +1727,9 @@ function getAimSortValue(entry, key) {
     case 'headAccuracyPercent':
       return entry.headAccuracyPercent;
     case 'accuracyPercent':
-      return entry.accuracyPercent;
+      return entry.spottedAccuracyPercent !== null
+        ? entry.spottedAccuracyPercent
+        : entry.accuracyPercent;
     case 'headshotKillPercent':
       return entry.headshotKillPercent;
     case 'counterStrafePercent':
@@ -1811,15 +1846,22 @@ function renderAimStats() {
   }
 
   const renderRow = (entry) => {
-    const ttdCls = msSpeedClass(entry.avgTimeToDamageMs, 510, 680);
-    const ttkCls = msSpeedClass(entry.avgTimeToKillMs, 650, 880);
-    const headAccCls = statPolarityClass(entry.headAccuracyPercent, 32.0, 18.0, 'val-strong');
-    const accCls = statPolarityClass(entry.accuracyPercent, 26.0, 16.0);
+    const hasSpottedAcc = entry.spottedAccuracyPercent !== null;
+    const displayAcc = hasSpottedAcc ? entry.spottedAccuracyPercent : entry.accuracyPercent;
+    const ttdCls = msSpeedClass(entry.avgTimeToDamageMs, 510, 660);
+    const ttkCls = msSpeedClass(entry.avgTimeToKillMs, 680, 920);
+    const headAccCls = statPolarityClass(entry.headAccuracyPercent, 28.0, 15.0, 'val-strong');
+    const accCls = hasSpottedAcc
+      ? statPolarityClass(entry.spottedAccuracyPercent, 34.0, 20.0)
+      : statPolarityClass(entry.accuracyPercent, 22.0, 12.0);
     const hsKillCls = entry.headshotKillPercent !== null && entry.headshotKillPercent >= 55.0 ? 'stat-accent' : '';
-    const csCls = statPolarityClass(entry.counterStrafePercent, 82.0, 68.0);
-    const fbCls = statPolarityClass(entry.firstBulletAccuracyPercent, 38.0, 22.0);
-    const dpsCls = statPolarityClass(entry.avgDamagePerShot, 18.0, 10.0, 'val-strong');
-    const shotTitle = `${entry.shotsHit} hits / ${entry.shotsFired} shots fired`;
+    const csCls = statPolarityClass(entry.counterStrafePercent, 85.0, 70.0);
+    const fbCls = statPolarityClass(entry.firstBulletAccuracyPercent, 35.0, 18.0);
+    const dpsCls = statPolarityClass(entry.avgDamagePerShot, 14.0, 7.0, 'val-strong');
+    const allShotsAccText = entry.accuracyPercent !== null ? `${entry.accuracyPercent.toFixed(1)}%` : '—';
+    const shotTitle = hasSpottedAcc
+      ? `Spotted: ${entry.spottedAccuracyPercent.toFixed(1)}% · All shots: ${allShotsAccText} (${entry.shotsHit} hits / ${entry.shotsFired} shots)`
+      : `${entry.shotsHit} hits / ${entry.shotsFired} shots fired`;
     const headTitle = `${entry.headHits} head hits / ${entry.hitgroups.total} total hits`;
 
     return `
@@ -1836,7 +1878,7 @@ function renderAimStats() {
           <span class="aim-ms-pill ${ttkCls}">${fmtMs(entry.avgTimeToKillMs)}</span>
         </td>
         <td class="${headAccCls}" title="${esc(headTitle)}">${fmtPct(entry.headAccuracyPercent, 1)}</td>
-        <td class="${accCls}" title="${esc(shotTitle)}">${fmtPct(entry.accuracyPercent, 1)}</td>
+        <td class="${accCls}" title="${esc(shotTitle)}">${fmtPct(displayAcc, 1)}</td>
         <td class="${hsKillCls}">${fmtPct(entry.headshotKillPercent, 0)}</td>
         <td class="${csCls}">${fmtPct(entry.counterStrafePercent, 1)}</td>
         ${hasFirstBullet ? `<td class="${fbCls}">${fmtPct(entry.firstBulletAccuracyPercent, 1)}</td>` : ''}
@@ -2067,14 +2109,15 @@ function renderWinProbChart(round) {
     label: pt.label || 'State update',
   }));
 
+  const plantTime = getRoundPlantTime(round);
   const maxTime = Math.max(20, num(round.replay?.durationSeconds, 0), ...points.map((p) => p.t));
   const width = 620;
   const height = 256;
-  const pad = { top: 18, right: 20, bottom: 30, left: 46 };
+  const pad = { top: 18, right: 26, bottom: 30, left: 46 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
-  state.currentChartMetrics = { padLeft: pad.left, plotW, padTop: pad.top, plotH, maxTime };
+  state.currentChartMetrics = { padLeft: pad.left, plotW, padTop: pad.top, plotH, maxTime, plantTime };
 
   const xOf = (t) => pad.left + (t / maxTime) * plotW;
   const yOf = (p) => pad.top + (1 - p) * plotH;
@@ -2096,7 +2139,7 @@ function renderWinProbChart(round) {
   const xTicks = [];
   for (let i = 0; i <= xTickCount; i++) {
     const tVal = (maxTime * i) / xTickCount;
-    xTicks.push({ x: xOf(tVal), label: fmtClock(tVal) });
+    xTicks.push({ x: xOf(tVal), label: fmtChartClock(tVal, plantTime) });
   }
 
   const clipCtId = `clip-ct-r${round.roundNumber}`;
@@ -2185,7 +2228,7 @@ function renderWinProbChart(round) {
                 class="chart-dot"
                 tabindex="0"
                 role="button"
-                aria-label="${esc(fmtClock(pt.t))}: ${esc(pt.label)}, CT ${Math.round(pt.prob * 100)}%"
+                aria-label="${esc(fmtChartClock(pt.t, plantTime))}: ${esc(pt.label)}, CT ${Math.round(pt.prob * 100)}%"
               ></circle>
             </g>
           `;
@@ -2205,9 +2248,13 @@ function renderEventLedger(round) {
     return;
   }
 
+  const plantTime = getRoundPlantTime(round);
+  let bombPlanted = false;
+
   dom['event-ledger'].innerHTML = events
     .map((ev, idx) => {
       const eType = normEventType(ev.eventType);
+      if (eType === 'bomb_planted') bombPlanted = true;
       const isSuicide = String(ev.eventType ?? '').toLowerCase() === 'suicide';
       const defaultSide = eType === 'bomb_planted' || eType === 'bomb_exploded' ? 'T' : 'CT';
       const actorSide = normSide(ev.actorSide) || defaultSide;
@@ -2259,14 +2306,50 @@ function renderEventLedger(round) {
 
       const aliveText = `${num(ev.ctAliveBefore, 0)}v${num(ev.tAliveBefore, 0)}`;
       const tSec = Math.max(0, num(ev.timeSeconds, 0));
+      const isPostPlant =
+        plantTime !== null &&
+        (bombPlanted ||
+          eType === 'bomb_planted' ||
+          eType === 'bomb_defused' ||
+          eType === 'bomb_exploded' ||
+          tSec > plantTime + 1e-6);
+
+      let timeHtml;
+      let aliveHtml;
+      if (!isPostPlant) {
+        const roundRem = Math.max(0, Math.ceil(ROUND_DURATION_SECONDS - tSec - 1e-6));
+        const timeCls = roundRem <= 10 ? 'ledger-time urgent' : 'ledger-time';
+        timeHtml = `<span class="${timeCls}" title="Round time remaining">${fmtRoundCountdown(tSec)}</span>`;
+        aliveHtml = `<span class="ledger-alive" title="CT vs T alive before event">${aliveText}</span>`;
+      } else {
+        const elapsedSincePlant = Math.max(0, tSec - plantTime);
+        const isExploded = eType === 'bomb_exploded';
+        const isDefused = eType === 'bomb_defused';
+        const bombRem = isExploded
+          ? 0
+          : Math.max(0, Math.ceil(C4_TIMER_SECONDS - elapsedSincePlant - 1e-6));
+        const bombClock = isExploded ? '0:00' : fmtBombCountdown(elapsedSincePlant);
+        const bombClasses = ['ledger-alive', 'bomb-timer'];
+        if (bombRem <= 10 && !isDefused) bombClasses.push('bomb-urgent');
+        if (isDefused) bombClasses.push('bomb-defused');
+        if (isExploded) bombClasses.push('bomb-exploded');
+        const bombTitle = isDefused
+          ? `C4 Defused (${bombClock} left) · ${aliveText} alive`
+          : isExploded
+            ? `C4 Exploded (0:00) · ${aliveText} alive`
+            : `C4 Timer: ${bombClock} left · ${aliveText} alive`;
+        timeHtml = '<span class="ledger-time post-plant" aria-hidden="true"></span>';
+        aliveHtml = `<span class="${bombClasses.join(' ')}" title="${esc(bombTitle)}">${bombClock}</span>`;
+      }
+
       const swingTitle = ev.targetName
         ? `CT Win Chance: ${probBeforeStr}% → ${probAfterStr}% · ${ev.actorName || 'Actor'} (${actorSide}): ${fmtSigned(actorSwing, 1, '%')} · ${ev.targetName} (${targetSide}): ${fmtSigned(targetSwing, 1, '%')}`
         : `CT Win Chance: ${probBeforeStr}% → ${probAfterStr}% · ${actorSide} Swing: ${fmtSigned(displaySwing, 1, '%')}`;
 
       return `
         <li class="ledger-row" data-event-index="${idx}" data-event-time="${tSec.toFixed(2)}">
-          <span class="ledger-time">${fmtClock(tSec)}</span>
-          <span class="ledger-alive" title="CT vs T alive before event">${aliveText}</span>
+          ${timeHtml}
+          ${aliveHtml}
           <div class="ledger-desc">${actionHtml}</div>
           <span class="ledger-prob" title="CT Win Probability shift">${probBeforeStr}% → ${probAfterStr}%</span>
           <span class="ledger-swing ${swingColorCls}" title="${esc(swingTitle)}">${fmtSigned(displaySwing, 1, '%')}</span>
@@ -3035,11 +3118,12 @@ function bindEvents() {
     highlightLedgerByTime(pt.t);
     const ctPct = Math.round(pt.prob * 100);
     const tPct = 100 - ctPct;
+    const plantTime = state.currentChartMetrics?.plantTime ?? null;
     showTooltip(
       `
         <div class="tt-head">
           <span>${esc(pt.label)}</span>
-          <span class="mono text-muted">${fmtClock(pt.t)}</span>
+          <span class="mono text-muted">${esc(fmtChartClock(pt.t, plantTime))}</span>
         </div>
         <div class="tt-body mono">
           <span style="color:var(--ct)">CT ${ctPct}%</span> · <span style="color:var(--t)">T ${tPct}%</span>

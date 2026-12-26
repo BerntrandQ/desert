@@ -15,14 +15,17 @@
 //!   firearm kill tick (so instant 1-taps / AWP kills record their full
 //!   spotted-to-kill latency while multi-hit sprays properly lift the average
 //!   instead of being erased by a median collapse).
-//! - **Shot Accuracy %**, **Head Accuracy %**, **Headshot Kill %**,
-//!   **First-Bullet Accuracy %**, **Counter-Strafe %** (CS2 34% accurate
-//!   movement-speed rule + grounded check), **Avg Damage per Shot**, and
-//!   **Hitgroup Breakdown** (`head`, `chest`, `stomach`, `arms`, `legs`).
+//! - **Shot Accuracy %**, **Spotted Accuracy %** (combat bursts with an enemy
+//!   spotted or hit, excluding smoke spam and empty prefires), **Head Accuracy %**,
+//!   **Headshot Kill %**, **First-Bullet Accuracy %**, **Counter-Strafe %**
+//!   (rifles & snipers only, CS2 accurate movement speed thresholds + grounded
+//!   check), **Avg Damage per Shot**, and **Hitgroup Breakdown** (`head`, `chest`,
+//!   `stomach`, `arms`, `legs`). Post-round shots and firearm damages after
+//!   `round.end_tick` are excluded.
 
 use std::collections::HashMap;
 
-use cs2_core::{Hitgroup, HitgroupBreakdown, ParsedMatch, PlayerAimStats, TeamId};
+use cs2_core::{Hitgroup, HitgroupBreakdown, ParsedMatch, ParsedRound, PlayerAimStats, TeamId};
 
 use crate::rating::round2;
 
@@ -47,9 +50,17 @@ const SPOT_DEBOUNCE_MS: f64 = 1500.0;
 /// Maximum span (ms) tracked from engagement spot to kill tick for Time to Kill.
 const MAX_TTK_MS: f64 = 5000.0;
 
-/// Minimum pause (ms) between firearm shots to treat the next shot as a fresh
-/// burst-opening ("first bullet") attempt.
+/// Maximum gap (ms) between consecutive firearm shots inside the same firing burst.
+/// Shots separated by more than this pause start a fresh burst-opening attempt.
 const BURST_RESET_MS: f64 = 450.0;
+
+/// Lookback window (ms) before a burst's opening shot for enemy spotting events
+/// to classify the burst as a combat burst.
+const COMBAT_SPOT_LOOKBACK_MS: f64 = 2500.0;
+
+/// Lookahead tolerance (ms) after a burst's final shot for late server radar-spot
+/// updates to still classify the burst as a combat burst.
+const COMBAT_SPOT_LOOKAHEAD_MS: f64 = 250.0;
 
 /// Compact player descriptor shared between `stats` and `aim` engines.
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +68,14 @@ pub(crate) struct PlayerRef<'a> {
     pub steam_id: &'a str,
     pub name: &'a str,
     pub team: TeamId,
+}
+
+/// Compact per-shot descriptor used during per-round burst evaluation.
+#[derive(Debug, Clone, Copy)]
+struct RoundShot {
+    tick: i32,
+    has_valid_cs_vel: bool,
+    counter_strafed: bool,
 }
 
 /// Zero-allocation ASCII case-insensitive substring check.
@@ -102,40 +121,38 @@ pub fn is_firearm_weapon(weapon: &str) -> bool {
         || contains_ascii_ignore_case(w, "prop_"))
 }
 
-/// CS2 accurate movement speed threshold (Hammer units/sec, ~34% of weapon max speed).
+/// Returns `true` ONLY for rifles and sniper rifles where CS2 counter-strafing
+/// applies (excludes run-and-gun SMGs, pistols, shotguns, and LMGs).
 #[inline]
-fn weapon_counter_strafe_threshold(weapon: &str) -> f32 {
-    if contains_ascii_ignore_case(weapon, "awp")
-        || contains_ascii_ignore_case(weapon, "scar20")
-        || contains_ascii_ignore_case(weapon, "g3sg1")
-    {
-        68.0
-    } else if contains_ascii_ignore_case(weapon, "ak47")
+pub fn is_counter_strafe_weapon(weapon: &str) -> bool {
+    contains_ascii_ignore_case(weapon, "ak47")
         || contains_ascii_ignore_case(weapon, "m4a1")
         || contains_ascii_ignore_case(weapon, "m4a4")
         || contains_ascii_ignore_case(weapon, "galil")
         || contains_ascii_ignore_case(weapon, "famas")
         || contains_ascii_ignore_case(weapon, "aug")
         || contains_ascii_ignore_case(weapon, "sg556")
+        || contains_ascii_ignore_case(weapon, "awp")
         || contains_ascii_ignore_case(weapon, "ssg08")
-    {
-        75.0
-    } else if contains_ascii_ignore_case(weapon, "usp")
-        || contains_ascii_ignore_case(weapon, "hkp2000")
-        || contains_ascii_ignore_case(weapon, "glock")
-        || contains_ascii_ignore_case(weapon, "deagle")
-        || contains_ascii_ignore_case(weapon, "p250")
-        || contains_ascii_ignore_case(weapon, "fiveseven")
-        || contains_ascii_ignore_case(weapon, "tec9")
-        || contains_ascii_ignore_case(weapon, "cz75")
-        || contains_ascii_ignore_case(weapon, "elite")
-        || contains_ascii_ignore_case(weapon, "revolver")
-    {
-        80.0
+        || contains_ascii_ignore_case(weapon, "scar20")
+        || contains_ascii_ignore_case(weapon, "g3sg1")
+}
+
+/// CS2 accurate movement speed threshold (Hammer units/sec) for rifles & snipers:
+/// `72.0` u/s for AWP and `78.0` u/s for rifles and other snipers.
+#[inline]
+fn weapon_counter_strafe_threshold(weapon: &str) -> f32 {
+    if contains_ascii_ignore_case(weapon, "awp") {
+        72.0
     } else {
-        // SMGs, shotguns, and heavy weapons have slightly higher accurate move speed.
-        85.0
+        78.0
     }
+}
+
+/// Returns `true` when `tick` falls after a competitive round's live end tick.
+#[inline]
+fn is_post_round_tick(round: &ParsedRound, tick: i32) -> bool {
+    round.end_tick > round.freeze_end_tick && tick > round.end_tick
 }
 
 #[inline]
@@ -151,8 +168,14 @@ fn round1(v: f64) -> f64 {
 struct AimAccum {
     shots_fired: u32,
     shots_hit_ticks: u32,
-    shots_with_velocity: u32,
-    counter_strafed_shots: u32,
+    combat_shots: u32,
+    combat_hits: u32,
+    combat_burst_opening_shots: u32,
+    combat_burst_opening_hits: u32,
+    combat_cs_shots_with_vel: u32,
+    combat_cs_counter_strafed: u32,
+    cs_shots_with_vel: u32,
+    cs_counter_strafed: u32,
     burst_opening_shots: u32,
     burst_opening_hits: u32,
     firearm_damage: u32,
@@ -186,6 +209,10 @@ pub(crate) fn compute_aim_stats(
     let spot_debounce_ticks = ((SPOT_DEBOUNCE_MS / 1000.0) * tickrate).round() as i32;
     let max_ttk_ticks = ((MAX_TTK_MS / 1000.0) * tickrate).round() as i32;
     let burst_reset_ticks = ((BURST_RESET_MS / 1000.0) * tickrate).round() as i32;
+    let combat_spot_lookback_ticks =
+        ((COMBAT_SPOT_LOOKBACK_MS / 1000.0) * tickrate).round() as i32;
+    let combat_spot_lookahead_ticks =
+        ((COMBAT_SPOT_LOOKAHEAD_MS / 1000.0) * tickrate).round() as i32;
 
     let mut accums: Vec<AimAccum> = (0..n_players)
         .map(|_| AimAccum {
@@ -195,11 +222,15 @@ pub(crate) fn compute_aim_stats(
         })
         .collect();
 
+    let mut has_any_spots = false;
+
     // Reusable per-round scratch buffers to avoid repeated heap allocations.
     let mut victim_hp: Vec<i32> = vec![100; n_players];
     let mut victim_died: Vec<bool> = vec![false; n_players];
+    let mut round_shots_by_player: Vec<Vec<RoundShot>> = vec![Vec::new(); n_players];
     let mut shot_ticks_by_player: Vec<Vec<i32>> = vec![Vec::new(); n_players];
     let mut hit_ticks_by_player: Vec<Vec<i32>> = vec![Vec::new(); n_players];
+    let mut spotter_ticks_by_player: Vec<Vec<i32>> = vec![Vec::new(); n_players];
     let mut pair_dmg_ticks: HashMap<(usize, usize), Vec<i32>> = HashMap::with_capacity(32);
     let mut pair_spot_ticks: HashMap<(usize, usize), Vec<i32>> = HashMap::with_capacity(32);
     let mut sorted_damages: Vec<&cs2_core::ParsedDamage> = Vec::new();
@@ -208,17 +239,26 @@ pub(crate) fn compute_aim_stats(
     for round in &parsed.rounds {
         victim_hp.fill(100);
         victim_died.fill(false);
+        for v in &mut round_shots_by_player {
+            v.clear();
+        }
         for v in &mut shot_ticks_by_player {
             v.clear();
         }
         for v in &mut hit_ticks_by_player {
             v.clear();
         }
+        for v in &mut spotter_ticks_by_player {
+            v.clear();
+        }
         pair_dmg_ticks.clear();
         pair_spot_ticks.clear();
 
-        // 1. Process firearm shots (shots_fired, counter-strafing, burst tracking).
+        // 1. Process live-round firearm shots (shots_fired, rifle/sniper counter-strafing, burst prep).
         for shot in &round.shots {
+            if is_post_round_tick(round, shot.tick) {
+                continue;
+            }
             if !is_firearm_weapon(&shot.weapon) {
                 continue;
             }
@@ -227,23 +267,40 @@ pub(crate) fn compute_aim_stats(
             };
             let acc = &mut accums[p_idx];
             acc.shots_fired += 1;
-            shot_ticks_by_player[p_idx].push(shot.tick);
 
-            if let Some(vel) = shot.velocity_2d {
-                if vel.is_finite() && vel >= 0.0 {
-                    acc.shots_with_velocity += 1;
-                    let threshold = weapon_counter_strafe_threshold(&shot.weapon);
-                    if vel <= threshold && shot.on_ground.unwrap_or(true) {
-                        acc.counter_strafed_shots += 1;
+            let (has_valid_cs_vel, counter_strafed) = if is_counter_strafe_weapon(&shot.weapon) {
+                if let Some(vel) = shot.velocity_2d {
+                    if vel.is_finite() && vel >= 0.0 {
+                        let threshold = weapon_counter_strafe_threshold(&shot.weapon);
+                        let cs = vel <= threshold && shot.on_ground.unwrap_or(true);
+                        acc.cs_shots_with_vel += 1;
+                        if cs {
+                            acc.cs_counter_strafed += 1;
+                        }
+                        (true, cs)
+                    } else {
+                        (false, false)
                     }
+                } else {
+                    (false, false)
                 }
-            }
+            } else {
+                (false, false)
+            };
+
+            round_shots_by_player[p_idx].push(RoundShot {
+                tick: shot.tick,
+                has_valid_cs_vel,
+                counter_strafed,
+            });
         }
-        for ticks in &mut shot_ticks_by_player {
-            ticks.sort_unstable();
+        for p_idx in 0..n_players {
+            let shots = &mut round_shots_by_player[p_idx];
+            shots.sort_by_key(|s| s.tick);
+            shot_ticks_by_player[p_idx].extend(shots.iter().map(|s| s.tick));
         }
 
-        // 2. Index enemy spotting rising edges by (spotter_idx, spotted_idx).
+        // 2. Index enemy spotting rising edges by (spotter_idx, spotted_idx) and per spotter.
         for sp in &round.spotted_events {
             let (Some(&spotter_idx), Some(&spotted_idx)) = (
                 id_to_idx.get(sp.spotter_steam_id.as_str()),
@@ -251,25 +308,35 @@ pub(crate) fn compute_aim_stats(
             ) else {
                 continue;
             };
-            if spotter_idx == spotted_idx {
+            if spotter_idx == spotted_idx || roster[spotter_idx].team == roster[spotted_idx].team {
                 continue;
             }
+            has_any_spots = true;
             pair_spot_ticks
                 .entry((spotter_idx, spotted_idx))
                 .or_default()
                 .push(sp.tick);
+            spotter_ticks_by_player[spotter_idx].push(sp.tick);
         }
         for ticks in pair_spot_ticks.values_mut() {
             ticks.sort_unstable();
             ticks.dedup();
         }
+        for ticks in &mut spotter_ticks_by_player {
+            ticks.sort_unstable();
+            ticks.dedup();
+        }
 
-        // 3. Process enemy firearm damages in chronological order (HP-capped, hitgroups, hit ticks).
+        // 3. Process live-round enemy firearm damages in chronological order
+        //    (HP-capped, hitgroups, hit ticks).
         sorted_damages.clear();
         sorted_damages.extend(round.damages.iter());
         sorted_damages.sort_by_key(|d| d.tick);
 
         for dmg in &sorted_damages {
+            if is_post_round_tick(round, dmg.tick) {
+                continue;
+            }
             let Some(att_id) = dmg.attacker_steam_id.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -318,30 +385,73 @@ pub(crate) fn compute_aim_stats(
                 .push(dmg.tick);
         }
 
-        // 4. Deduplicate per-player hit ticks and evaluate unique shots_hit & first-bullet accuracy.
+        // 4. Deduplicate per-player hit ticks, group live shots into bursts (<= 450ms),
+        //    and classify combat bursts (landed hit OR enemy spotted in [start-2500ms, end+250ms]).
         for p_idx in 0..n_players {
             let hits = &mut hit_ticks_by_player[p_idx];
             hits.sort_unstable();
             hits.dedup();
             accums[p_idx].shots_hit_ticks += hits.len() as u32;
 
-            let shots = &shot_ticks_by_player[p_idx];
+            let shots = &round_shots_by_player[p_idx];
             if shots.is_empty() {
                 continue;
             }
-            let mut prev_tick: Option<i32> = None;
-            for &s_tick in shots {
-                let is_burst_opening = match prev_tick {
-                    None => true,
-                    Some(prev) => s_tick.saturating_sub(prev) >= burst_reset_ticks,
-                };
-                prev_tick = Some(s_tick);
-                if is_burst_opening {
-                    accums[p_idx].burst_opening_shots += 1;
-                    if hit_matches_shot_tick(hits, s_tick) {
-                        accums[p_idx].burst_opening_hits += 1;
+            let spotter_ticks = &spotter_ticks_by_player[p_idx];
+            let acc = &mut accums[p_idx];
+
+            let mut start = 0usize;
+            while start < shots.len() {
+                let mut end = start;
+                while end + 1 < shots.len()
+                    && shots[end + 1].tick.saturating_sub(shots[end].tick) <= burst_reset_ticks
+                {
+                    end += 1;
+                }
+                let burst = &shots[start..=end];
+                let burst_start_tick = burst[0].tick;
+                let burst_end_tick = burst[burst.len() - 1].tick;
+
+                let mut burst_hits: u32 = 0;
+                let mut prev_hit_idx: Option<usize> = None;
+                for s in burst {
+                    if let Some(hit_idx) = find_matching_hit_idx(hits, s.tick) {
+                        if prev_hit_idx != Some(hit_idx) {
+                            burst_hits += 1;
+                            prev_hit_idx = Some(hit_idx);
+                        }
                     }
                 }
+
+                let opening_hit = hit_matches_shot_tick(hits, burst_start_tick);
+                acc.burst_opening_shots += 1;
+                if opening_hit {
+                    acc.burst_opening_hits += 1;
+                }
+
+                let min_spot_tick = burst_start_tick.saturating_sub(combat_spot_lookback_ticks);
+                let max_spot_tick = burst_end_tick.saturating_add(combat_spot_lookahead_ticks);
+                let is_combat_burst = burst_hits > 0
+                    || has_spot_in_window(spotter_ticks, min_spot_tick, max_spot_tick);
+
+                if is_combat_burst {
+                    acc.combat_shots += burst.len() as u32;
+                    acc.combat_hits += burst_hits;
+                    acc.combat_burst_opening_shots += 1;
+                    if opening_hit {
+                        acc.combat_burst_opening_hits += 1;
+                    }
+                    for s in burst {
+                        if s.has_valid_cs_vel {
+                            acc.combat_cs_shots_with_vel += 1;
+                            if s.counter_strafed {
+                                acc.combat_cs_counter_strafed += 1;
+                            }
+                        }
+                    }
+                }
+
+                start = end + 1;
             }
         }
 
@@ -424,7 +534,7 @@ pub(crate) fn compute_aim_stats(
                 accums[att_idx].headshot_kills += 1;
             }
 
-            if !is_firearm_weapon(&kill.weapon) {
+            if is_post_round_tick(round, kill.tick) || !is_firearm_weapon(&kill.weapon) {
                 continue;
             }
 
@@ -495,6 +605,15 @@ pub(crate) fn compute_aim_stats(
             0.0
         };
 
+        let spotted_accuracy_percent = if has_any_spots && acc.combat_shots > 0 {
+            let combat_hits = acc.combat_hits.min(acc.combat_shots);
+            Some(round2(
+                (f64::from(combat_hits) / f64::from(acc.combat_shots)) * 100.0,
+            ))
+        } else {
+            None
+        };
+
         let head_hits = acc.hitgroups.head;
         let total_body_hits = acc.hitgroups.head
             + acc.hitgroups.chest
@@ -525,23 +644,39 @@ pub(crate) fn compute_aim_stats(
             None
         };
 
-        let counter_strafe_percent = if acc.shots_with_velocity > 0 {
+        let counter_strafe_percent = if has_any_spots && acc.combat_cs_shots_with_vel > 0 {
             Some(round2(
-                (f64::from(acc.counter_strafed_shots) / f64::from(acc.shots_with_velocity)) * 100.0,
+                (f64::from(acc.combat_cs_counter_strafed)
+                    / f64::from(acc.combat_cs_shots_with_vel))
+                    * 100.0,
+            ))
+        } else if acc.cs_shots_with_vel > 0 {
+            Some(round2(
+                (f64::from(acc.cs_counter_strafed) / f64::from(acc.cs_shots_with_vel)) * 100.0,
             ))
         } else {
             None
         };
 
-        let first_bullet_accuracy_percent = if acc.burst_opening_shots > 0 {
-            round2(
-                (f64::from(acc.burst_opening_hits) / f64::from(acc.burst_opening_shots)) * 100.0,
-            )
-        } else {
-            0.0
-        };
+        let first_bullet_accuracy_percent =
+            if has_any_spots && acc.combat_burst_opening_shots > 0 {
+                round2(
+                    (f64::from(acc.combat_burst_opening_hits)
+                        / f64::from(acc.combat_burst_opening_shots))
+                        * 100.0,
+                )
+            } else if acc.burst_opening_shots > 0 {
+                round2(
+                    (f64::from(acc.burst_opening_hits) / f64::from(acc.burst_opening_shots))
+                        * 100.0,
+                )
+            } else {
+                0.0
+            };
 
-        let avg_damage_per_shot = if shots_fired > 0 {
+        let avg_damage_per_shot = if has_any_spots && acc.combat_shots > 0 {
+            round2(f64::from(acc.firearm_damage) / f64::from(acc.combat_shots))
+        } else if shots_fired > 0 {
             round2(f64::from(acc.firearm_damage) / f64::from(shots_fired))
         } else {
             0.0
@@ -554,6 +689,7 @@ pub(crate) fn compute_aim_stats(
             shots_fired,
             shots_hit,
             accuracy_percent,
+            spotted_accuracy_percent,
             head_hits,
             head_accuracy_percent,
             headshot_kill_percent,
@@ -638,16 +774,31 @@ fn find_engagement_spot_tick(
     Some(spots[idx])
 }
 
+/// Returns the index in `sorted_hits` matching `shot_tick` (with `+1` tick
+/// tolerance for subtick event ordering), if any.
+#[inline]
+fn find_matching_hit_idx(sorted_hits: &[i32], shot_tick: i32) -> Option<usize> {
+    let pos = sorted_hits.partition_point(|&t| t < shot_tick);
+    if let Some(&hit_tick) = sorted_hits.get(pos) {
+        if hit_tick <= shot_tick.saturating_add(1) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
 /// Checks whether a sorted slice of hit ticks contains a hit on `shot_tick`
 /// (with `+1` tick tolerance for subtick event ordering).
 #[inline]
 fn hit_matches_shot_tick(sorted_hits: &[i32], shot_tick: i32) -> bool {
-    let pos = sorted_hits.partition_point(|&t| t < shot_tick);
-    if let Some(&hit_tick) = sorted_hits.get(pos) {
-        hit_tick <= shot_tick.saturating_add(1)
-    } else {
-        false
-    }
+    find_matching_hit_idx(sorted_hits, shot_tick).is_some()
+}
+
+/// Returns `true` if `sorted_spots` contains any tick in `[min_tick, max_tick]`.
+#[inline]
+fn has_spot_in_window(sorted_spots: &[i32], min_tick: i32, max_tick: i32) -> bool {
+    let pos = sorted_spots.partition_point(|&t| t < min_tick);
+    sorted_spots.get(pos).is_some_and(|&t| t <= max_tick)
 }
 
 /// Computes a 10%-trimmed arithmetic mean of `samples` (or exact mean when `len < 8`).
@@ -690,6 +841,46 @@ mod tests {
         assert!(!is_firearm_weapon("c4"));
         assert!(!is_firearm_weapon("world"));
         assert!(!is_firearm_weapon(""));
+
+        // Counter-strafe weapons: rifles and snipers only.
+        for w in [
+            "ak47",
+            "M4A1_Silencer",
+            "m4a4",
+            "galilar",
+            "famas",
+            "aug",
+            "sg556",
+            "awp",
+            "ssg08",
+            "scar20",
+            "g3sg1",
+        ] {
+            assert!(is_counter_strafe_weapon(w), "expected counter-strafe weapon: {}", w);
+        }
+        for w in [
+            "mp9",
+            "mac10",
+            "p90",
+            "ump45",
+            "glock",
+            "usp_silencer",
+            "deagle",
+            "p250",
+            "xm1014",
+            "mag7",
+            "negev",
+            "m249",
+        ] {
+            assert!(
+                !is_counter_strafe_weapon(w),
+                "expected non-counter-strafe weapon: {}",
+                w
+            );
+        }
+        assert_eq!(weapon_counter_strafe_threshold("awp"), 72.0);
+        assert_eq!(weapon_counter_strafe_threshold("ak47"), 78.0);
+        assert_eq!(weapon_counter_strafe_threshold("ssg08"), 78.0);
     }
 
     #[test]

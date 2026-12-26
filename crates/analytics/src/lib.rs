@@ -522,6 +522,7 @@ mod tests {
         assert_eq!(a1.shots_fired, 6);
         assert_eq!(a1.shots_hit, 4);
         assert_eq!(a1.accuracy_percent, 66.67);
+        assert_eq!(a1.spotted_accuracy_percent, Some(66.67));
         // Hitgroups: Head(1) + Neck(1) = 2 head, 1 chest, 1 stomach -> 2/4 = 50.0% head accuracy.
         assert_eq!(a1.head_hits, 2);
         assert_eq!(a1.hitgroups.head, 2);
@@ -549,6 +550,7 @@ mod tests {
             .find(|p| p.steam_id == "b5")
             .unwrap();
         assert_eq!(b5.shots_fired, 0);
+        assert_eq!(b5.spotted_accuracy_percent, None);
         assert_eq!(b5.avg_time_to_damage_ms, None);
         assert_eq!(b5.avg_time_to_kill_ms, None);
         assert_eq!(b5.counter_strafe_percent, None);
@@ -613,6 +615,16 @@ mod tests {
                 aim.name,
                 aim.accuracy_percent
             );
+            let spotted_acc = aim
+                .spotted_accuracy_percent
+                .expect("sample spotted_accuracy_percent present");
+            assert!(
+                (15.0..=100.0).contains(&spotted_acc) && spotted_acc >= aim.accuracy_percent,
+                "{} spotted_accuracy_percent={} (raw={})",
+                aim.name,
+                spotted_acc,
+                aim.accuracy_percent
+            );
             assert_eq!(aim.headshot_kill_percent, p.hs_percent);
             let ttd = aim.avg_time_to_damage_ms.expect("sample TTD present");
             assert!(
@@ -637,13 +649,13 @@ mod tests {
             );
             let cs_pct = aim.counter_strafe_percent.expect("sample counter-strafe present");
             assert!(
-                (65.0..=96.0).contains(&cs_pct),
+                (65.0..=98.0).contains(&cs_pct),
                 "{} counter_strafe_percent={}",
                 aim.name,
                 cs_pct
             );
             assert!(
-                (10.0..=85.0).contains(&aim.first_bullet_accuracy_percent),
+                (10.0..=100.0).contains(&aim.first_bullet_accuracy_percent),
                 "{} first_bullet_accuracy_percent={}",
                 aim.name,
                 aim.first_bullet_accuracy_percent
@@ -775,6 +787,7 @@ mod tests {
         assert_eq!(a1.shots_fired, 1);
         assert_eq!(a1.shots_hit, 1); // Collateral on same tick deduplicated to 1 shot hit!
         assert_eq!(a1.accuracy_percent, 100.0);
+        assert_eq!(a1.spotted_accuracy_percent, None); // No spotting telemetry -> None
         assert_eq!(a1.hitgroups.chest, 1);
         assert_eq!(a1.hitgroups.stomach, 1);
         assert_eq!(a1.counter_strafe_percent, None); // Velocity absent -> None
@@ -784,6 +797,7 @@ mod tests {
         let a2 = analysis.aim_stats.iter().find(|p| p.steam_id == "a2").unwrap();
         assert_eq!(a2.shots_fired, 2);
         assert_eq!(a2.shots_hit, 1);
+        assert_eq!(a2.spotted_accuracy_percent, None);
         assert_eq!(a2.first_bullet_accuracy_percent, 0.0);
         assert_eq!(a2.avg_time_to_damage_ms, None);
         assert_eq!(a2.avg_time_to_kill_ms, None);
@@ -1956,5 +1970,269 @@ mod tests {
             a5_ttk,
             a5_ttd
         );
+    }
+
+    #[test]
+    fn aim_excludes_post_round_shots_and_firearm_damages() {
+        // Round live window is [1000, 3000]; shots & damages after tick 3000 are post-round.
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 3000,
+            duration_seconds: 31.25,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            spotted_events: vec![ParsedSpottedEvent {
+                tick: 1968,
+                time_seconds: 15.125,
+                spotter_steam_id: "a1".into(),
+                spotted_steam_id: "b1".into(),
+            }],
+            shots: vec![
+                // Live-round combat 1-tap kill at tick 2000 (counter-strafed).
+                mk_shot(2000, 15.625, "a1", Side::Ct, "ak47", Some(10.0), Some(true)),
+                // Post-round celebratory running spray after end_tick (3000): must be excluded!
+                mk_shot(3050, 32.03, "a1", Side::Ct, "ak47", Some(215.0), Some(true)),
+                mk_shot(3056, 32.12, "a1", Side::Ct, "ak47", Some(215.0), Some(true)),
+                mk_shot(3062, 32.22, "a1", Side::Ct, "ak47", Some(215.0), Some(false)),
+                mk_shot(3200, 34.38, "a1", Side::Ct, "ak47", Some(215.0), Some(true)),
+            ],
+            damages: vec![
+                mk_dmg(2000, 15.625, "a1", "b1", Side::Ct, Side::T, 100, "ak47", Hitgroup::Head),
+                // Post-round stray leg hit after end_tick: must not affect hitgroups/damage/hits.
+                mk_dmg(3200, 34.38, "a1", "b2", Side::Ct, Side::T, 20, "ak47", Hitgroup::LeftLeg),
+            ],
+            kills: vec![mk_kill(
+                2000,
+                15.625,
+                Some("a1"),
+                "b1",
+                Some(Side::Ct),
+                Side::T,
+                None,
+                false,
+            )],
+            flashes: vec![],
+            bomb_events: vec![],
+            replay: None,
+        };
+
+        let parsed = ParsedMatch {
+            filename: "post_round_exclusion.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 31.25,
+            file_size_bytes: 512,
+            parse_time_ms: 1,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let a1 = analysis.aim_stats.iter().find(|p| p.steam_id == "a1").unwrap();
+        assert_eq!(a1.shots_fired, 1);
+        assert_eq!(a1.shots_hit, 1);
+        assert_eq!(a1.accuracy_percent, 100.0);
+        assert_eq!(a1.spotted_accuracy_percent, Some(100.0));
+        assert_eq!(a1.counter_strafe_percent, Some(100.0));
+        assert_eq!(a1.first_bullet_accuracy_percent, 100.0);
+        assert_eq!(a1.avg_damage_per_shot, 100.0);
+        assert_eq!(a1.hitgroups.head, 1);
+        assert_eq!(a1.hitgroups.legs, 0);
+    }
+
+    #[test]
+    fn aim_smoke_spam_bursts_do_not_drag_down_combat_metrics() {
+        // 64 tick: BURST_RESET = 29 ticks (450ms), spot lookback = 160 ticks (2500ms),
+        // spot lookahead = 16 ticks (250ms).
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 6000,
+            duration_seconds: 78.13,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            spotted_events: vec![
+                // Real duel 1: a1 spots b1 at tick 1968 before hitting burst at 2000..2006.
+                ParsedSpottedEvent {
+                    tick: 1968,
+                    time_seconds: 15.125,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b1".into(),
+                },
+                // Real duel 2 (missed): a1 spots b2 at tick 3950, whiffs a 2-shot burst at 4000..4006.
+                ParsedSpottedEvent {
+                    tick: 3950,
+                    time_seconds: 46.09,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b2".into(),
+                },
+            ],
+            shots: vec![
+                // Combat burst 1 (2 shots, 2 hits, both counter-strafed, opening shot hits):
+                mk_shot(2000, 15.625, "a1", Side::Ct, "ak47", Some(15.0), Some(true)),
+                mk_shot(2006, 15.719, "a1", Side::Ct, "ak47", Some(20.0), Some(true)),
+                // Smoke-spam burst (6 shots at ticks 2800..2830 — >2500ms after spot 1968 and
+                // well before spot 3950, 0 hits, running at 200 u/s): MUST NOT affect combat stats!
+                mk_shot(2800, 28.125, "a1", Side::Ct, "ak47", Some(200.0), Some(true)),
+                mk_shot(2806, 28.219, "a1", Side::Ct, "ak47", Some(200.0), Some(true)),
+                mk_shot(2812, 28.313, "a1", Side::Ct, "ak47", Some(200.0), Some(true)),
+                mk_shot(2818, 28.406, "a1", Side::Ct, "ak47", Some(200.0), Some(true)),
+                mk_shot(2824, 28.500, "a1", Side::Ct, "ak47", Some(200.0), Some(true)),
+                mk_shot(2830, 28.594, "a1", Side::Ct, "ak47", Some(200.0), Some(true)),
+                // Combat burst 2 (enemy spotted at 3950, 2 missed shots, both counter-strafed):
+                mk_shot(4000, 46.875, "a1", Side::Ct, "ak47", Some(12.0), Some(true)),
+                mk_shot(4006, 46.969, "a1", Side::Ct, "ak47", Some(18.0), Some(true)),
+            ],
+            damages: vec![
+                mk_dmg(2000, 15.625, "a1", "b1", Side::Ct, Side::T, 30, "ak47", Hitgroup::Chest),
+                mk_dmg(2006, 15.719, "a1", "b1", Side::Ct, Side::T, 70, "ak47", Hitgroup::Head),
+            ],
+            kills: vec![mk_kill(
+                2006,
+                15.719,
+                Some("a1"),
+                "b1",
+                Some(Side::Ct),
+                Side::T,
+                None,
+                false,
+            )],
+            flashes: vec![],
+            bomb_events: vec![],
+            replay: None,
+        };
+
+        let parsed = ParsedMatch {
+            filename: "smoke_spam_isolation.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 78.13,
+            file_size_bytes: 512,
+            parse_time_ms: 1,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let a1 = analysis.aim_stats.iter().find(|p| p.steam_id == "a1").unwrap();
+
+        // Raw accuracy counts all 10 live shots (2/10 = 20.0%).
+        assert_eq!(a1.shots_fired, 10);
+        assert_eq!(a1.shots_hit, 2);
+        assert_eq!(a1.accuracy_percent, 20.0);
+
+        // Combat bursts = burst 1 (2 shots, 2 hits) + burst 2 (2 shots, 0 hits) = 4 combat shots!
+        // Smoke-spam burst (6 shots running at 200 u/s) is excluded from combat stats:
+        assert_eq!(a1.spotted_accuracy_percent, Some(50.0)); // 2 / 4 = 50.0%
+        assert_eq!(a1.first_bullet_accuracy_percent, 50.0); // 1 / 2 combat bursts (not 1/3 = 33.33%)
+        assert_eq!(a1.avg_damage_per_shot, 25.0); // 100 dmg / 4 combat shots (not 100/10 = 10.0)
+        assert_eq!(a1.counter_strafe_percent, Some(100.0)); // 4 / 4 combat shots (not 4/10 = 40.0%)
+    }
+
+    #[test]
+    fn aim_counter_strafe_excludes_smgs_and_pistols_and_enforces_rifle_vs_awp_thresholds() {
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 5000,
+            duration_seconds: 62.5,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            spotted_events: vec![
+                ParsedSpottedEvent {
+                    tick: 1968,
+                    time_seconds: 15.125,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b1".into(),
+                },
+                ParsedSpottedEvent {
+                    tick: 2968,
+                    time_seconds: 30.75,
+                    spotter_steam_id: "a2".into(),
+                    spotted_steam_id: "b2".into(),
+                },
+            ],
+            shots: vec![
+                // a1: 2 properly counter-strafed rifle shots (75 u/s <= 78.0 threshold)
+                // + 6 run-and-gun SMG/pistol shots at 220 u/s -> SMG/pistol shots MUST NOT drag CS% down!
+                mk_shot(2000, 15.625, "a1", Side::Ct, "ak47", Some(75.0), Some(true)),
+                mk_shot(2006, 15.719, "a1", Side::Ct, "m4a1_silencer", Some(18.0), Some(true)),
+                mk_shot(2012, 15.813, "a1", Side::Ct, "mp9", Some(220.0), Some(true)),
+                mk_shot(2018, 15.906, "a1", Side::Ct, "mp9", Some(220.0), Some(false)),
+                mk_shot(2024, 16.000, "a1", Side::Ct, "mac10", Some(230.0), Some(true)),
+                mk_shot(2030, 16.094, "a1", Side::Ct, "mac10", Some(230.0), Some(true)),
+                mk_shot(2036, 16.188, "a1", Side::Ct, "glock", Some(210.0), Some(true)),
+                mk_shot(2042, 16.281, "a1", Side::Ct, "glock", Some(210.0), Some(true)),
+                // a2: AWP at 70.0 u/s (<= 72.0 -> pass) and AWP at 75.0 u/s (> 72.0 -> fail!) => 50.0%
+                mk_shot(3000, 31.25, "a2", Side::Ct, "awp", Some(70.0), Some(true)),
+                mk_shot(3080, 32.50, "a2", Side::Ct, "awp", Some(75.0), Some(true)),
+                // a3: ONLY SMG/pistol shots -> counter_strafe_percent is None (no rifle/sniper shots)
+                mk_shot(3500, 39.06, "a3", Side::Ct, "mp9", Some(220.0), Some(true)),
+                mk_shot(3506, 39.16, "a3", Side::Ct, "glock", Some(15.0), Some(true)),
+            ],
+            damages: vec![
+                mk_dmg(2000, 15.625, "a1", "b1", Side::Ct, Side::T, 100, "ak47", Hitgroup::Head),
+                mk_dmg(3000, 31.25, "a2", "b2", Side::Ct, Side::T, 100, "awp", Hitgroup::Chest),
+            ],
+            kills: vec![
+                mk_kill(2000, 15.625, Some("a1"), "b1", Some(Side::Ct), Side::T, None, false),
+                mk_kill(3000, 31.25, Some("a2"), "b2", Some(Side::Ct), Side::T, None, false),
+            ],
+            flashes: vec![],
+            bomb_events: vec![],
+            replay: None,
+        };
+
+        let parsed = ParsedMatch {
+            filename: "counter_strafe_weapons.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 62.5,
+            file_size_bytes: 512,
+            parse_time_ms: 1,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let a1 = analysis.aim_stats.iter().find(|p| p.steam_id == "a1").unwrap();
+        let a2 = analysis.aim_stats.iter().find(|p| p.steam_id == "a2").unwrap();
+        let a3 = analysis.aim_stats.iter().find(|p| p.steam_id == "a3").unwrap();
+
+        // a1: 2/2 rifle shots counter-strafed (75 u/s passes 78 u/s rifle threshold), 6 SMG/pistol ignored.
+        assert_eq!(a1.shots_fired, 8);
+        assert_eq!(a1.counter_strafe_percent, Some(100.0));
+
+        // a2: AWP 70 u/s passes 72 u/s threshold, AWP 75 u/s fails 72 u/s threshold -> 50.0%.
+        assert_eq!(a2.counter_strafe_percent, Some(50.0));
+
+        // a3: Only SMG/pistol shots -> None for counter_strafe_percent.
+        assert_eq!(a3.shots_fired, 2);
+        assert_eq!(a3.counter_strafe_percent, None);
     }
 }

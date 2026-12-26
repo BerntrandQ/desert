@@ -1972,7 +1972,51 @@ code {
   font-weight: 600;
   color: var(--text-secondary);
   min-width: 82px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
   text-align: center;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.replay-clock.bomb-active {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.4);
+  color: #b45309;
+  font-weight: 700;
+}
+
+[data-theme="dark"] .replay-clock.bomb-active {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.44);
+  color: #fbbf24;
+}
+
+.replay-clock.bomb-urgent {
+  background: var(--neg-soft);
+  border-color: rgba(204, 62, 62, 0.46);
+  color: var(--neg-text);
+  font-weight: 700;
+}
+
+[data-theme="dark"] .replay-clock.bomb-urgent {
+  background: var(--neg-soft);
+  border-color: rgba(230, 96, 96, 0.52);
+  color: var(--neg-text);
+}
+
+.replay-clock.bomb-defused {
+  background: var(--pos-soft);
+  border-color: rgba(26, 148, 89, 0.44);
+  color: var(--pos-text);
+  font-weight: 700;
+}
+
+[data-theme="dark"] .replay-clock.bomb-defused {
+  background: var(--pos-soft);
+  border-color: rgba(54, 201, 126, 0.48);
+  color: var(--pos-text);
 }
 
 .replay-scrubber-wrap {
@@ -2540,7 +2584,7 @@ code {
 
 .ledger-row {
   display: grid;
-  grid-template-columns: 44px 38px minmax(0, 1fr) auto auto;
+  grid-template-columns: 44px 52px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 10px;
   padding: 9px 10px;
@@ -2567,6 +2611,17 @@ code {
   color: var(--text-muted);
 }
 
+.ledger-time.urgent {
+  color: var(--neg-text);
+  font-weight: 700;
+}
+
+.ledger-time.post-plant {
+  min-height: 1px;
+  pointer-events: none;
+  user-select: none;
+}
+
 .ledger-alive {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -2577,6 +2632,70 @@ code {
   border-radius: 4px;
   text-align: center;
   padding: 1px 4px;
+  white-space: nowrap;
+}
+
+.ledger-alive.bomb-timer {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 1px 5px;
+  font-weight: 700;
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.44);
+  color: #b45309;
+}
+
+.ledger-alive.bomb-timer::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+[data-theme="dark"] .ledger-alive.bomb-timer {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fbbf24;
+}
+
+.ledger-alive.bomb-urgent {
+  background: var(--neg-soft);
+  border-color: rgba(204, 62, 62, 0.48);
+  color: var(--neg-text);
+}
+
+[data-theme="dark"] .ledger-alive.bomb-urgent {
+  background: var(--neg-soft);
+  border-color: rgba(230, 96, 96, 0.52);
+  color: var(--neg-text);
+}
+
+.ledger-alive.bomb-exploded {
+  background: rgba(204, 62, 62, 0.18);
+  border-color: rgba(204, 62, 62, 0.56);
+  color: var(--neg-text);
+}
+
+[data-theme="dark"] .ledger-alive.bomb-exploded {
+  background: rgba(230, 96, 96, 0.22);
+  border-color: rgba(230, 96, 96, 0.58);
+  color: var(--neg-text);
+}
+
+.ledger-alive.bomb-defused {
+  background: var(--pos-soft);
+  border-color: rgba(26, 148, 89, 0.45);
+  color: var(--pos-text);
+}
+
+[data-theme="dark"] .ledger-alive.bomb-defused {
+  background: var(--pos-soft);
+  border-color: rgba(54, 201, 126, 0.48);
+  color: var(--pos-text);
 }
 
 .ledger-desc {
@@ -3836,7 +3955,7 @@ code {
   }
 
   .ledger-row {
-    grid-template-columns: 40px 34px minmax(0, 1fr) auto;
+    grid-template-columns: 40px 48px minmax(0, 1fr) auto;
   }
 
   .ledger-prob {

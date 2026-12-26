@@ -104,6 +104,65 @@ pub(crate) fn is_firearm_weapon(weapon: &str) -> bool {
         || weapon == "bumpmine")
 }
 
+/// Resolves shooter kinematics across `(tick - 1, tick)` to account for CS2 subtick
+/// firing where a player fires while counter-strafed and begins accelerating before
+/// the end of the server tick.
+///
+/// Prefers grounded samples over airborne samples, and when both are grounded
+/// (or neither is grounded) picks the sample with the smaller finite `velocity_2d`.
+pub(crate) fn resolve_subtick_shot_kinematics(
+    shot_kinematics: &HashMap<(i32, u64), ShotKinematics>,
+    tick: i32,
+    player_id: u64,
+) -> ShotKinematics {
+    let curr = shot_kinematics.get(&(tick, player_id)).copied();
+    let prev = if tick > 0 {
+        shot_kinematics
+            .get(&(tick.saturating_sub(1), player_id))
+            .copied()
+    } else {
+        None
+    };
+
+    match (prev, curr) {
+        (Some(p), Some(c)) => pick_better_shot_kinematics(p, c),
+        (Some(p), None) => p,
+        (None, Some(c)) => c,
+        (None, None) => ShotKinematics::default(),
+    }
+}
+
+fn pick_better_shot_kinematics(prev: ShotKinematics, curr: ShotKinematics) -> ShotKinematics {
+    let p_vel = prev.velocity_2d.filter(|v| v.is_finite() && *v >= 0.0);
+    let c_vel = curr.velocity_2d.filter(|v| v.is_finite() && *v >= 0.0);
+    match (p_vel, c_vel) {
+        (Some(pv), Some(cv)) => {
+            let p_grounded = prev.on_ground.unwrap_or(true);
+            let c_grounded = curr.on_ground.unwrap_or(true);
+            match (p_grounded, c_grounded) {
+                (true, false) => prev,
+                (false, true) => curr,
+                _ => {
+                    if pv < cv {
+                        prev
+                    } else {
+                        curr
+                    }
+                }
+            }
+        }
+        (Some(_), None) => prev,
+        (None, Some(_)) => curr,
+        (None, None) => {
+            if prev.on_ground == Some(true) && curr.on_ground != Some(true) {
+                prev
+            } else {
+                curr
+            }
+        }
+    }
+}
+
 /// Map a CS2 `HitGroup_t` code/name into a normalized [`Hitgroup`].
 pub(crate) fn parse_hitgroup(hitgroup_code: i32, hitgroup_name: &str) -> Hitgroup {
     match hitgroup_code {
@@ -1018,11 +1077,7 @@ pub(crate) fn build_parsed_match(
             else {
                 continue;
             };
-            let kin: ShotKinematics = telemetry
-                .shot_kinematics
-                .get(&(s.tick, player_id))
-                .copied()
-                .unwrap_or_default();
+            let kin = resolve_subtick_shot_kinematics(&telemetry.shot_kinematics, s.tick, player_id);
             shots.push(ParsedShot {
                 tick: s.tick,
                 time_seconds: ticks_to_round_seconds(s.tick, comp.freeze_end_tick, meta.tickrate),

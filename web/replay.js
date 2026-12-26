@@ -14,6 +14,7 @@
   const FLAG_FLASHED = 1 << 4;
 
   const MAP_SIZE = 1024;
+  const ROUND_DURATION_SECONDS = 115.0;
   const C4_TIMER_SECONDS = 40.0;
   const KILL_TRAIL_DURATION = 1.9;
   const KILL_IMPACT_DURATION = 0.65;
@@ -620,6 +621,21 @@
     return `${m}:${String(r).padStart(2, '0')}`;
   }
 
+  function fmtRoundCountdown(elapsedSeconds) {
+    const elapsed = Number.isFinite(elapsedSeconds) ? Math.max(0, elapsedSeconds) : 0;
+    return fmtClock(Math.max(0, Math.ceil(ROUND_DURATION_SECONDS - elapsed - 1e-6)));
+  }
+
+  function fmtBombCountdownClock(remainingSeconds) {
+    const rem = Number.isFinite(remainingSeconds) ? Math.max(0, remainingSeconds) : 0;
+    return fmtClock(Math.max(0, Math.ceil(rem - 1e-6)));
+  }
+
+  function fmtBombLiveTimer(remainingSeconds) {
+    const rem = Number.isFinite(remainingSeconds) ? Math.max(0, remainingSeconds) : 0;
+    return `${rem.toFixed(1)}s`;
+  }
+
   const WEAPON_DISPLAY_NAMES = {
     ak47: 'AK-47',
     m4a1_silencer: 'M4A1-S',
@@ -979,6 +995,10 @@
       frameMaps: [], // array of Map<playerIdx, tuple> for O(1) lookup per frame
       players: [],
       bombEvents: [],
+      plantTime: null,
+      plantSite: null,
+      defuseTime: null,
+      explodeTime: null,
       utilities: [],
       kills: [],
       deathTimeByPlayer: new Map(),
@@ -2331,52 +2351,81 @@
     }
 
     function drawInCanvasOverlays(vp, t, sampledPlayers, bomb) {
-      // 1) Top-left live status pill (clock + alive count + bomb timer if planted)
-      const ctAlive = sampledPlayers.filter((p) => p.side === 'CT' && p.alive).length;
-      const tAlive = sampledPlayers.filter((p) => p.side === 'T' && p.alive).length;
-
+      // Top-left single HUD pill:
+      // - Pre-plant: CS2 round countdown (1:55 -> 0:00) + CT/T alive count (XvX)
+      // - Post-plant: round timer disappears and XvX transitions into live C4 timer/status
       ctx.save();
       const padX = 12;
       const topY = 12;
-      const clockStr = fmtClock(t);
+      const sh = 24;
+      const midY = topY + sh / 2 + 0.5;
 
       ctx.font = '700 11.5px "JetBrains Mono", monospace';
-      const statusText = `${clockStr}  ·  ${ctAlive}v${tAlive}`;
-      const sw = ctx.measureText(statusText).width + 20;
-      const sh = 24;
-
-      drawRoundedRect(ctx, padX, topY, sw, sh, 6);
-      ctx.fillStyle = palette.hudBg;
-      ctx.fill();
-      ctx.strokeStyle = palette.hudBorder;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      ctx.fillStyle = palette.hudText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(clockStr, padX + 10, topY + sh / 2 + 0.5);
 
-      const sepX = padX + 10 + ctx.measureText(clockStr).width + 7;
-      ctx.fillStyle = palette.hudMuted;
-      ctx.fillText('·', sepX, topY + sh / 2 + 0.5);
+      const isPostPlant = Boolean(
+        bomb && (bomb.status === 'planted' || bomb.status === 'defused' || bomb.status === 'exploded')
+      );
 
-      const aliveX = sepX + 12;
-      ctx.fillStyle = palette.ct;
-      ctx.fillText(String(ctAlive), aliveX, topY + sh / 2 + 0.5);
-      const vX = aliveX + ctx.measureText(String(ctAlive)).width;
-      ctx.fillStyle = palette.hudMuted;
-      ctx.fillText('v', vX, topY + sh / 2 + 0.5);
-      ctx.fillStyle = palette.t;
-      ctx.fillText(String(tAlive), vX + ctx.measureText('v').width, topY + sh / 2 + 0.5);
+      if (!isPostPlant) {
+        const ctAlive = sampledPlayers.filter((p) => p.side === 'CT' && p.alive).length;
+        const tAlive = sampledPlayers.filter((p) => p.side === 'T' && p.alive).length;
+        const roundRemaining = Math.max(0, ROUND_DURATION_SECONDS - Math.max(0, t));
+        const isLowTime = roundRemaining < 10;
+        const clockStr = fmtRoundCountdown(t);
 
-      // Bomb banner below top-left status when planted/defused/exploded
-      if (bomb && (bomb.status === 'planted' || bomb.status === 'defused' || bomb.status === 'exploded')) {
+        const clockW = ctx.measureText(clockStr).width;
+        const sepGap = 7;
+        const sepW = ctx.measureText('·').width;
+        const ctStr = String(ctAlive);
+        const tStr = String(tAlive);
+        const ctW = ctx.measureText(ctStr).width;
+        const vW = ctx.measureText('v').width;
+        const tW = ctx.measureText(tStr).width;
+        const sw = 10 + clockW + sepGap + sepW + sepGap + ctW + vW + tW + 10;
+
+        drawRoundedRect(ctx, padX, topY, sw, sh, 6);
+        ctx.fillStyle = palette.hudBg;
+        ctx.fill();
+        ctx.strokeStyle = isLowTime ? palette.bombRed : palette.hudBorder;
+        ctx.lineWidth = isLowTime ? 1.2 : 1;
+        ctx.stroke();
+
+        let cursorX = padX + 10;
+        ctx.fillStyle = isLowTime ? palette.bombRed : palette.hudText;
+        ctx.fillText(clockStr, cursorX, midY);
+        cursorX += clockW + sepGap;
+
+        ctx.fillStyle = palette.hudMuted;
+        ctx.fillText('·', cursorX, midY);
+        cursorX += sepW + sepGap;
+
+        ctx.fillStyle = palette.ct;
+        ctx.fillText(ctStr, cursorX, midY);
+        cursorX += ctW;
+
+        ctx.fillStyle = palette.hudMuted;
+        ctx.fillText('v', cursorX, midY);
+        cursorX += vW;
+
+        ctx.fillStyle = palette.t;
+        ctx.fillText(tStr, cursorX, midY);
+      } else {
         let bLabel = '';
         let bColor = palette.bombRed;
+        let isUrgent = false;
+        let pulse = 0;
+
         if (bomb.status === 'planted') {
-          const rem = Math.max(0, C4_TIMER_SECONDS - Math.max(0, t - (bomb.plantT ?? t)));
-          bLabel = `C4 ${bomb.site ? `${bomb.site} ` : ''}${rem.toFixed(1)}s`;
+          const elapsed = Math.max(0, t - (bomb.plantT ?? viewer.plantTime ?? t));
+          const rem = Math.max(0, C4_TIMER_SECONDS - elapsed);
+          isUrgent = rem < 10;
+          const pulseHz = isUrgent ? 3.2 : rem < 20 ? 1.8 : 1.1;
+          const phase = (elapsed * pulseHz) % 1;
+          pulse = 0.5 + 0.5 * Math.cos(phase * Math.PI * 2);
+          const site = bomb.site || viewer.plantSite;
+          bLabel = site ? `C4 ${site} · ${fmtBombLiveTimer(rem)}` : `C4 · ${fmtBombLiveTimer(rem)}`;
           bColor = palette.bombRed;
         } else if (bomb.status === 'defused') {
           bLabel = 'C4 DEFUSED';
@@ -2386,17 +2435,39 @@
           bColor = palette.bombRed;
         }
 
-        const bw = ctx.measureText(bLabel).width + 18;
-        const by = topY + sh + 6;
-        drawRoundedRect(ctx, padX, by, bw, 22, 6);
+        const labelW = ctx.measureText(bLabel).width;
+        const sw = 23 + labelW + 10;
+
+        drawRoundedRect(ctx, padX, topY, sw, sh, 6);
         ctx.fillStyle = palette.hudBg;
         ctx.fill();
+        if (bomb.status === 'planted' && isUrgent) {
+          ctx.fillStyle = `rgba(239, 68, 68, ${(0.09 + 0.13 * pulse).toFixed(3)})`;
+          ctx.fill();
+        }
         ctx.strokeStyle = bColor;
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = isUrgent ? 1.5 : 1.2;
         ctx.stroke();
 
+        const dotX = padX + 13;
+        const dotY = topY + sh / 2;
+        if (bomb.status === 'planted') {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(dotX, dotY, 3.5 + pulse * (isUrgent ? 3.2 : 2.2), 0, Math.PI * 2);
+          ctx.fillStyle = bColor;
+          ctx.globalAlpha = 0.16 + 0.34 * pulse;
+          ctx.fill();
+          ctx.restore();
+        }
+
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, isUrgent ? 3.2 + 0.5 * pulse : 3.2, 0, Math.PI * 2);
         ctx.fillStyle = bColor;
-        ctx.fillText(bLabel, padX + 9, by + 11.5);
+        ctx.fill();
+
+        ctx.fillStyle = bColor;
+        ctx.fillText(bLabel, padX + 23, midY);
       }
 
       ctx.restore();
@@ -2621,7 +2692,15 @@
       els.spotlightBar.classList.remove('hidden');
     }
 
-    function updateScrubberAndClock() {
+    function fmtEventTickClock(eventT, forcePostPlant = false) {
+      if (viewer.plantTime !== null && (forcePostPlant || eventT >= viewer.plantTime)) {
+        const rem = Math.max(0, C4_TIMER_SECONDS - Math.max(0, eventT - viewer.plantTime));
+        return `C4 ${fmtBombCountdownClock(rem)}`;
+      }
+      return fmtRoundCountdown(eventT);
+    }
+
+    function updateScrubberAndClock(bomb) {
       const t = viewer.currentTime;
       const dur = Math.max(0.01, viewer.duration);
       if (els.scrubber) {
@@ -2630,10 +2709,49 @@
         const pct = clamp((t / dur) * 100, 0, 100);
         els.scrubber.style.setProperty('--scrub-pct', `${pct.toFixed(2)}%`);
       }
-      const clockText = `${fmtClock(t)} / ${fmtClock(viewer.duration)}`;
-      if (els.clock && viewer.lastClockText !== clockText) {
-        viewer.lastClockText = clockText;
+
+      let status = bomb?.status || null;
+      const plantT = bomb?.plantT ?? viewer.plantTime;
+      if (!status && viewer.plantTime !== null && t >= viewer.plantTime) {
+        if (viewer.defuseTime !== null && t >= viewer.defuseTime) {
+          status = 'defused';
+        } else if (viewer.explodeTime !== null && t >= viewer.explodeTime) {
+          status = 'exploded';
+        } else {
+          status = 'planted';
+        }
+      }
+
+      let clockText = '';
+      let isBombActive = false;
+      let isBombUrgent = false;
+      let isBombDefused = false;
+
+      if (status === 'planted') {
+        const rem = Math.max(0, C4_TIMER_SECONDS - Math.max(0, t - (plantT ?? t)));
+        clockText = `C4 ${fmtBombLiveTimer(rem)}`;
+        isBombActive = true;
+        isBombUrgent = rem < 10;
+      } else if (status === 'defused') {
+        clockText = 'DEFUSED';
+        isBombDefused = true;
+      } else if (status === 'exploded') {
+        clockText = 'EXPLODED';
+        isBombActive = true;
+        isBombUrgent = true;
+      } else {
+        const roundRem = Math.max(0, ROUND_DURATION_SECONDS - Math.max(0, t));
+        clockText = fmtRoundCountdown(t);
+        isBombUrgent = roundRem < 10;
+      }
+
+      const clockKey = `${clockText}|${isBombActive ? 1 : 0}|${isBombUrgent ? 1 : 0}|${isBombDefused ? 1 : 0}`;
+      if (els.clock && viewer.lastClockText !== clockKey) {
+        viewer.lastClockText = clockKey;
         els.clock.textContent = clockText;
+        els.clock.classList.toggle('bomb-active', isBombActive);
+        els.clock.classList.toggle('bomb-urgent', isBombUrgent);
+        els.clock.classList.toggle('bomb-defused', isBombDefused);
       }
     }
 
@@ -2647,9 +2765,10 @@
         const attacker = typeof k.attackerIdx === 'number' ? viewer.players[k.attackerIdx] : null;
         const victim = viewer.players[k.victimIdx];
         const cls = attacker?.side === 'CT' ? 'ct' : 't';
-        const title = `${fmtClock(k.t)} · ${attacker?.name || 'World'} eliminated ${victim?.name || 'Player'}`;
+        const tickClock = fmtEventTickClock(k.t);
+        const title = `${tickClock} · ${attacker?.name || 'World'} eliminated ${victim?.name || 'Player'}`;
         parts.push(
-          `<button class="replay-tick kill ${cls}" type="button" style="left:${pct.toFixed(2)}%" data-seek-t="${k.t.toFixed(2)}" title="${title.replace(/"/g, '&quot;')}" aria-label="Seek to ${fmtClock(k.t)}"></button>`
+          `<button class="replay-tick kill ${cls}" type="button" style="left:${pct.toFixed(2)}%" data-seek-t="${k.t.toFixed(2)}" title="${title.replace(/"/g, '&quot;')}" aria-label="Seek to ${tickClock}"></button>`
         );
       }
 
@@ -2658,8 +2777,9 @@
         if (kind !== 'plant' && kind !== 'defuse' && kind !== 'explode') continue;
         const pct = clamp((b.t / dur) * 100, 0, 100);
         const label = kind === 'plant' ? 'C4 Planted' : kind === 'defuse' ? 'C4 Defused' : 'C4 Exploded';
+        const tickClock = fmtEventTickClock(b.t, true);
         parts.push(
-          `<button class="replay-tick bomb ${kind}" type="button" style="left:${pct.toFixed(2)}%" data-seek-t="${b.t.toFixed(2)}" title="${fmtClock(b.t)} · ${label}" aria-label="Seek to ${label} at ${fmtClock(b.t)}"></button>`
+          `<button class="replay-tick bomb ${kind}" type="button" style="left:${pct.toFixed(2)}%" data-seek-t="${b.t.toFixed(2)}" title="${tickClock} · ${label}" aria-label="Seek to ${label} at ${tickClock}"></button>`
         );
       }
 
@@ -2697,7 +2817,7 @@
       updateKillfeedHud(t);
       updateMapControlHud();
       updateRosterHud(sampledPlayers, bomb);
-      updateScrubberAndClock();
+      updateScrubberAndClock(bomb);
       onTimeUpdate(t, viewer.duration);
     }
 
@@ -2853,6 +2973,10 @@
       viewer.lastMcTime = -999;
       viewer.mcDirty = true;
       viewer.bgCacheKey = '';
+      viewer.plantTime = null;
+      viewer.plantSite = null;
+      viewer.defuseTime = null;
+      viewer.explodeTime = null;
       if (els.killfeed) els.killfeed.innerHTML = '';
       updateSpotlightBar();
 
@@ -2880,6 +3004,10 @@
         els.phaseBadge?.classList.add('hidden');
         els.levelToggle?.classList.add('hidden');
         els.controlMeter?.classList.add('hidden');
+        if (els.clock) {
+          els.clock.textContent = fmtRoundCountdown(0);
+          els.clock.classList.remove('bomb-active', 'bomb-urgent', 'bomb-defused');
+        }
         if (els.mapBadge) {
           els.mapBadge.textContent = mapName || '—';
         }
@@ -2908,6 +3036,17 @@
       viewer.bombEvents = (Array.isArray(replay.bombEvents) ? [...replay.bombEvents] : []).sort(
         (a, b) => (a.t || 0) - (b.t || 0)
       );
+      for (const ev of viewer.bombEvents) {
+        const kind = String(ev.kind || '').toLowerCase();
+        if (kind === 'plant' && viewer.plantTime === null) {
+          viewer.plantTime = ev.t;
+          viewer.plantSite = ev.site || null;
+        } else if (kind === 'defuse' && viewer.defuseTime === null) {
+          viewer.defuseTime = ev.t;
+        } else if (kind === 'explode' && viewer.explodeTime === null) {
+          viewer.explodeTime = ev.t;
+        }
+      }
       viewer.utilities = Array.isArray(replay.utilities) ? [...replay.utilities] : [];
       viewer.kills = (Array.isArray(replay.kills) ? [...replay.kills] : []).sort(
         (a, b) => (a.t || 0) - (b.t || 0)
