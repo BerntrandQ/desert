@@ -3,16 +3,18 @@
 //! Computes per-player [`PlayerAimStats`] from normalized firearm shots,
 //! hitgroup-tagged enemy damages, kills, and enemy spotting rising edges:
 //!
-//! - **Time to Damage (`avg_time_to_damage_ms`)**: Median elapsed milliseconds
-//!   between an attacker spotting an enemy (`ParsedSpottedEvent`, coalescing
-//!   brief `< 600ms` radar-mask flickers) and landing the first firearm hit of
-//!   that engagement, filtered to `[120ms, 2000ms]` to exclude blind wallbangs,
-//!   smoke spam, late radar-spot artifacts, and stale cross-map spots. Returns
-//!   `None` when no spotting telemetry is available.
-//! - **Time to Kill (`avg_time_to_kill_ms`)**: Median elapsed milliseconds from
-//!   the same enemy-spotted engagement start to the fatal firearm kill tick
-//!   (so instant 1-taps / AWP kills record their full spotted-to-kill latency
-//!   rather than `0ms`, and multi-hit sprays include follow-up shot duration).
+//! - **Time to Damage (`avg_time_to_damage_ms`)**: 10%-trimmed mean elapsed
+//!   milliseconds between an attacker spotting an enemy (`ParsedSpottedEvent`,
+//!   anchored at or before the opening shot of the hitting burst and coalescing
+//!   `< 1500ms` cover/radar-mask flickers) and landing the first firearm hit of
+//!   that engagement, filtered to `[200ms, 3500ms]` to exclude blind wallbangs,
+//!   smoke spam, prefires, late radar-spot artifacts, and stale cross-map spots.
+//!   Returns `None` when no spotting telemetry is available.
+//! - **Time to Kill (`avg_time_to_kill_ms`)**: 10%-trimmed mean elapsed
+//!   milliseconds from the same enemy-spotted engagement start to the fatal
+//!   firearm kill tick (so instant 1-taps / AWP kills record their full
+//!   spotted-to-kill latency while multi-hit sprays properly lift the average
+//!   instead of being erased by a median collapse).
 //! - **Shot Accuracy %**, **Head Accuracy %**, **Headshot Kill %**,
 //!   **First-Bullet Accuracy %**, **Counter-Strafe %** (CS2 34% accurate
 //!   movement-speed rule + grounded check), **Avg Damage per Shot**, and
@@ -28,20 +30,22 @@ use crate::rating::round2;
 /// the same combat engagement.
 const ENGAGEMENT_GAP_MS: f64 = 2500.0;
 
-/// Minimum spotted-to-damage interval (ms) retained in TTD/TTK (filters blind
-/// prefires, wallbang/smoke hits, and late server radar-spot bit updates).
-const MIN_TTD_MS: f64 = 120.0;
+/// Minimum spotted-to-damage interval (ms) retained in TTD/TTK (filters prefires,
+/// blind wallbang/smoke hits, and late server radar-spot bit updates below human
+/// visual reaction + input pipeline latency).
+const MIN_TTD_MS: f64 = 200.0;
 
 /// Maximum spotted-to-damage interval (ms) retained in TTD/TTK (filters stale
-/// cross-map spots and long trigger-discipline holds).
-const MAX_TTD_MS: f64 = 2000.0;
+/// cross-map spots and extreme trigger-discipline holds without truncating long
+/// duels or missed-first-burst recoveries).
+const MAX_TTD_MS: f64 = 3500.0;
 
 /// Coalescing window (ms) for consecutive spotted rising edges on the same
-/// target so brief cover/radar-mask micro-flickers do not reset the timer.
-const SPOT_DEBOUNCE_MS: f64 = 600.0;
+/// target so brief cover strafes and radar-mask flickers do not reset the timer.
+const SPOT_DEBOUNCE_MS: f64 = 1500.0;
 
 /// Maximum span (ms) tracked from engagement spot to kill tick for Time to Kill.
-const MAX_TTK_MS: f64 = 4000.0;
+const MAX_TTK_MS: f64 = 5000.0;
 
 /// Minimum pause (ms) between firearm shots to treat the next shot as a fresh
 /// burst-opening ("first bullet") attempt.
@@ -346,6 +350,7 @@ pub(crate) fn compute_aim_stats(
             let Some(spots) = pair_spot_ticks.get(&(att_idx, vic_idx)) else {
                 continue;
             };
+            let att_shots = &shot_ticks_by_player[att_idx];
 
             let mut prev_eng_end_tick: Option<i32> = None;
             let mut idx = 0;
@@ -360,8 +365,16 @@ pub(crate) fn compute_aim_stats(
                 }
                 let eng_end_tick = dmg_ticks[end_idx];
 
+                let anchor_tick = find_burst_start_tick(
+                    att_shots,
+                    first_dmg_tick,
+                    burst_reset_ticks,
+                    max_ttd_ticks,
+                );
+
                 if let Some(spot_tick) = find_engagement_spot_tick(
                     spots,
+                    anchor_tick,
                     first_dmg_tick,
                     prev_eng_end_tick,
                     spot_debounce_ticks,
@@ -439,8 +452,16 @@ pub(crate) fn compute_aim_stats(
                 }
             }
 
+            let anchor_tick = find_burst_start_tick(
+                &shot_ticks_by_player[att_idx],
+                first_hit_tick,
+                burst_reset_ticks,
+                max_ttd_ticks,
+            );
+
             if let Some(spot_tick) = find_engagement_spot_tick(
                 spots,
+                anchor_tick,
                 first_hit_tick,
                 prev_eng_end_tick,
                 spot_debounce_ticks,
@@ -493,13 +514,13 @@ pub(crate) fn compute_aim_stats(
         };
 
         let avg_time_to_damage_ms = if !acc.spotted_ttd_ms.is_empty() {
-            Some(round1(median(&mut acc.spotted_ttd_ms)))
+            Some(round1(trimmed_mean(&mut acc.spotted_ttd_ms)))
         } else {
             None
         };
 
         let avg_time_to_kill_ms = if !acc.ttk_ms.is_empty() {
-            Some(round1(median(&mut acc.ttk_ms)))
+            Some(round1(trimmed_mean(&mut acc.ttk_ms)))
         } else {
             None
         };
@@ -548,19 +569,55 @@ pub(crate) fn compute_aim_stats(
     out
 }
 
+/// Locate the opening shot tick of the firing burst that produced `hit_tick`.
+///
+/// Anchoring the spotting lookup at or before the burst's first shot prevents
+/// late mid-spray `m_bSpottedByMask` server updates from producing artificially
+/// low TTD/TTK readings when the attacker had already begun firing.
+fn find_burst_start_tick(
+    sorted_shots: &[i32],
+    hit_tick: i32,
+    burst_reset_ticks: i32,
+    max_walkback_ticks: i32,
+) -> i32 {
+    if sorted_shots.is_empty() {
+        return hit_tick;
+    }
+    let pos = sorted_shots.partition_point(|&t| t <= hit_tick.saturating_add(1));
+    let Some(mut idx) = pos.checked_sub(1) else {
+        return hit_tick;
+    };
+    if hit_tick.saturating_sub(sorted_shots[idx]) > burst_reset_ticks {
+        return hit_tick;
+    }
+    while idx > 0 {
+        let prev = sorted_shots[idx - 1];
+        if sorted_shots[idx].saturating_sub(prev) <= burst_reset_ticks
+            && hit_tick.saturating_sub(prev) <= max_walkback_ticks
+        {
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    sorted_shots[idx].min(hit_tick)
+}
+
 /// Locate the start tick of the enemy-spotted encounter leading up to `first_dmg_tick`.
 ///
-/// Walks backwards across consecutive rising edges separated by at most `debounce_ticks`
-/// so brief cover/radar-mask flickers do not artificially reset the spotting clock, while
-/// stopping before `prev_eng_end_tick` and respecting `max_ttd_ticks`.
+/// Requires the matched rising edge to occur at or before `anchor_tick` (the burst's
+/// opening shot), and walks backwards across consecutive rising edges separated by at
+/// most `debounce_ticks` so brief cover/radar-mask flickers do not reset the timer,
+/// while stopping before `prev_eng_end_tick` and respecting `max_ttd_ticks`.
 fn find_engagement_spot_tick(
     spots: &[i32],
+    anchor_tick: i32,
     first_dmg_tick: i32,
     prev_eng_end_tick: Option<i32>,
     debounce_ticks: i32,
     max_ttd_ticks: i32,
 ) -> Option<i32> {
-    let pos = spots.partition_point(|&t| t <= first_dmg_tick);
+    let pos = spots.partition_point(|&t| t <= anchor_tick);
     let mut idx = pos.checked_sub(1)?;
     if prev_eng_end_tick.is_some_and(|prev_end| spots[idx] <= prev_end) {
         return None;
@@ -593,18 +650,23 @@ fn hit_matches_shot_tick(sorted_hits: &[i32], shot_tick: i32) -> bool {
     }
 }
 
-/// Computes the statistical median of `samples` (robust against single-fight outliers).
-fn median(samples: &mut [f64]) -> f64 {
+/// Computes a 10%-trimmed arithmetic mean of `samples` (or exact mean when `len < 8`).
+///
+/// Preserves the natural right-skew of gunfights and multi-hit spray kill times
+/// (unlike a raw median, which collapses TTK onto 1-taps) while still resisting
+/// single extreme outliers in small match samples.
+fn trimmed_mean(samples: &mut [f64]) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = samples.len() / 2;
-    if samples.len().is_multiple_of(2) {
-        (samples[mid - 1] + samples[mid]) * 0.5
+    let trim = if samples.len() >= 8 {
+        (samples.len() / 10).max(1)
     } else {
-        samples[mid]
-    }
+        0
+    };
+    let slice = &samples[trim..samples.len() - trim];
+    slice.iter().sum::<f64>() / slice.len() as f64
 }
 
 #[cfg(test)]
@@ -631,19 +693,29 @@ mod tests {
     }
 
     #[test]
-    fn median_ignores_single_fight_outliers() {
-        let mut odd = vec![150.0, 480.0, 500.0, 520.0, 1900.0];
-        assert!((median(&mut odd) - 500.0).abs() < 1e-6);
+    fn trimmed_mean_preserves_right_skew_and_trims_single_outliers() {
+        // Small sample (< 8): exact arithmetic mean so multi-hit kills lift TTK above 1-taps.
+        let mut small = vec![400.0, 400.0, 400.0, 800.0, 800.0];
+        assert!((trimmed_mean(&mut small) - 560.0).abs() < 1e-6);
 
-        let mut even = vec![150.0, 490.0, 510.0, 1900.0];
-        assert!((median(&mut even) - 500.0).abs() < 1e-6);
+        // Larger sample (>= 8): trims bottom 10% and top 10% (1 each from 10 items).
+        let mut ten = vec![
+            180.0, 460.0, 480.0, 500.0, 520.0, 540.0, 580.0, 620.0, 700.0, 3400.0,
+        ];
+        // Central 8 average = (460+480+500+520+540+580+620+700) / 8 = 4400 / 8 = 550.0
+        assert!((trimmed_mean(&mut ten) - 550.0).abs() < 1e-6);
     }
 
     #[test]
-    fn spot_debounce_coalesces_brief_cover_flickers_but_stops_at_stale_spots() {
-        // Stale spot at tick 100 (long ago), fresh encounter at 1000, brief flicker re-spot at 1018, hit at 1032.
-        let spots = [100, 1000, 1018];
-        let found = find_engagement_spot_tick(&spots, 1032, None, 38, 128);
+    fn spot_debounce_coalesces_brief_cover_flickers_and_ignores_mid_spray_late_spots() {
+        // Stale spot at tick 100 (long ago), fresh encounter at 1000, brief flicker re-spot at 1060 (~940ms),
+        // burst opens at 1072, hit lands at 1084.
+        let spots = [100, 1000, 1060, 1078];
+        let shots = [1072, 1078, 1084];
+        let anchor = find_burst_start_tick(&shots, 1084, 29, 224);
+        assert_eq!(anchor, 1072);
+        // Ignores mid-spray late spot (1078 > anchor 1072) and coalesces 1060 back to 1000!
+        let found = find_engagement_spot_tick(&spots, anchor, 1084, None, 96, 224);
         assert_eq!(found, Some(1000));
     }
 }

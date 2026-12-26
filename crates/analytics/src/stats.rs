@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use cs2_core::{
     BombEventType, Clutches, MatchAnalysis, MatchInfo, MultiKills, ParsedBombEvent, ParsedDamage,
     ParsedKill, ParsedMatch, ParsedRound, PlayerRoundSwing, PlayerStats, RoundAnalysis,
-    RoundEndReason, RoundSwingEvent, Side, TeamId, TeamSummary, WinProbPoint,
+    RoundEndReason, RoundSwingEvent, Side, SidePlayerStats, TeamId, TeamSummary, WinProbPoint,
 };
 
 pub use crate::aim::is_utility_weapon;
@@ -46,15 +46,25 @@ const HLTV_ASSIST_MIN_DAMAGE: u32 = 40;
 /// 40s C4 timer (`> 30s` after plant) do not contribute Round Swing when the bomb explodes.
 const LATE_BOMB_CUTOFF_SECONDS: f64 = 30.0;
 
-/// Side-specific accumulator used to compute CT and T ratings cleanly.
+/// Side-specific accumulator used to compute full CT and T scoreboard splits cleanly.
 #[derive(Debug, Default, Clone)]
 struct SideAccum {
     rounds: u32,
     kills: u32,
     deaths: u32,
+    assists: u32,
+    flash_assists: u32,
+    headshots: u32,
     damage: u32,
+    utility_damage: u32,
+    enemies_flashed: u32,
     kast_rounds: u32,
+    opening_kills: u32,
+    opening_deaths: u32,
+    trade_kills: u32,
+    traded_deaths: u32,
     multi_kills: MultiKills,
+    clutches: Clutches,
     swing_sum: f64,
 }
 
@@ -499,6 +509,7 @@ fn analyze_round(
         acc.side_mut(side).damage += eff_u32;
         if is_utility_weapon(&dmg.weapon) {
             acc.utility_damage += eff_u32;
+            acc.side_mut(side).utility_damage += eff_u32;
         }
     }
 
@@ -659,8 +670,10 @@ fn analyze_round(
                             let assister_swing = team_gain_pct * ASSISTER_SWING_SHARE;
                             scratch.round_state[assister_idx].swing += assister_swing;
                             accums[assister_idx].assists += 1;
+                            accums[assister_idx].side_mut(att_side).assists += 1;
                             if kill.assisted_flash {
                                 accums[assister_idx].flash_assists += 1;
+                                accums[assister_idx].side_mut(att_side).flash_assists += 1;
                             }
                             if meets_dmg_assist {
                                 scratch.round_state[assister_idx].had_assist = true;
@@ -685,7 +698,9 @@ fn analyze_round(
                         opening_recorded = true;
                         is_opening = true;
                         accums[att_idx].opening_kills += 1;
+                        accums[att_idx].side_mut(att_side).opening_kills += 1;
                         accums[vic_idx].opening_deaths += 1;
+                        accums[vic_idx].side_mut(kill.victim_side).opening_deaths += 1;
                     }
 
                     // Trade kill / traded death detection within 5.0 seconds.
@@ -700,11 +715,15 @@ fn analyze_round(
                                 prev.traded = true;
                                 scratch.round_state[prev.victim_idx].was_traded = true;
                                 accums[prev.victim_idx].traded_deaths += 1;
+                                accums[prev.victim_idx]
+                                    .side_mut(prev.victim_side)
+                                    .traded_deaths += 1;
                             }
                         }
                     }
                     if is_trade {
                         accums[att_idx].trade_kills += 1;
+                        accums[att_idx].side_mut(att_side).trade_kills += 1;
                     }
 
                     // Credit attacker kill & swing.
@@ -713,6 +732,7 @@ fn analyze_round(
                     accums[att_idx].kills += 1;
                     if kill.headshot {
                         accums[att_idx].headshots += 1;
+                        accums[att_idx].side_mut(att_side).headshots += 1;
                     }
                     accums[att_idx].side_mut(att_side).kills += 1;
                     scratch.round_state[vic_idx].swing += target_credit_pct;
@@ -1149,6 +1169,9 @@ fn analyze_round(
         {
             if let Some(&att_idx) = id_to_idx.get(flash.attacker_steam_id.as_str()) {
                 accums[att_idx].enemies_flashed += 1;
+                accums[att_idx]
+                    .side_mut(flash.attacker_side)
+                    .enemies_flashed += 1;
             }
         }
     }
@@ -1270,15 +1293,22 @@ fn resolve_clutch(
     let Some((idx, opp_count)) = clutch else {
         return;
     };
+    let won = winner_side == side;
     let acc = &mut accums[idx];
-    acc.clutches.attempts += 1;
-    if winner_side == side {
+    record_clutch(&mut acc.clutches, opp_count, won);
+    record_clutch(&mut acc.side_mut(side).clutches, opp_count, won);
+}
+
+#[inline]
+fn record_clutch(clutches: &mut Clutches, opp_count: u8, won: bool) {
+    clutches.attempts += 1;
+    if won {
         match opp_count {
-            1 => acc.clutches.v1 += 1,
-            2 => acc.clutches.v2 += 1,
-            3 => acc.clutches.v3 += 1,
-            4 => acc.clutches.v4 += 1,
-            _ => acc.clutches.v5 += 1,
+            1 => clutches.v1 += 1,
+            2 => clutches.v2 += 1,
+            3 => clutches.v3 += 1,
+            4 => clutches.v4 += 1,
+            _ => clutches.v5 += 1,
         }
     }
 }
@@ -1291,6 +1321,93 @@ fn record_multi_kill(mk: &mut MultiKills, kills_in_round: u32) {
         3 => mk.k3 += 1,
         4 => mk.k4 += 1,
         _ => mk.k5 += 1,
+    }
+}
+
+fn finalize_side_stats(side: SideAccum) -> SidePlayerStats {
+    let rounds = side.rounds;
+    let rounds_f = rounds as f64;
+
+    let hs_percent = if side.kills > 0 {
+        round2((side.headshots as f64 / side.kills as f64) * 100.0)
+    } else {
+        0.0
+    };
+    let adr = if rounds > 0 {
+        round2(side.damage as f64 / rounds_f)
+    } else {
+        0.0
+    };
+    let kast_percent = if rounds > 0 {
+        round2((side.kast_rounds as f64 / rounds_f) * 100.0)
+    } else {
+        0.0
+    };
+    let kpr = if rounds > 0 {
+        round2(side.kills as f64 / rounds_f)
+    } else {
+        0.0
+    };
+    let dpr = if rounds > 0 {
+        round2(side.deaths as f64 / rounds_f)
+    } else {
+        0.0
+    };
+    let kd_ratio = if side.deaths > 0 {
+        round2(side.kills as f64 / side.deaths as f64)
+    } else {
+        round2(side.kills as f64)
+    };
+    let kd_diff = side.kills as i32 - side.deaths as i32;
+    let avg_swing = if rounds > 0 {
+        side.swing_sum / rounds_f
+    } else {
+        0.0
+    };
+
+    let (rating, rating_breakdown) = compute_rating(RatingInput {
+        rounds_played: rounds,
+        kills: side.kills,
+        deaths: side.deaths,
+        damage: side.damage,
+        kast_rounds: side.kast_rounds,
+        multi_kills: MultiKillsRef::from(&side.multi_kills),
+        round_swing_percent: avg_swing,
+    });
+
+    let clutch_wins = side.clutches.v1
+        + side.clutches.v2
+        + side.clutches.v3
+        + side.clutches.v4
+        + side.clutches.v5;
+
+    SidePlayerStats {
+        rounds_played: rounds,
+        kills: side.kills,
+        deaths: side.deaths,
+        assists: side.assists,
+        flash_assists: side.flash_assists,
+        headshots: side.headshots,
+        hs_percent,
+        damage: side.damage,
+        adr,
+        utility_damage: side.utility_damage,
+        enemies_flashed: side.enemies_flashed,
+        kast_percent,
+        kpr,
+        dpr,
+        kd_ratio,
+        kd_diff,
+        rating,
+        rating_breakdown,
+        round_swing_percent: round2(avg_swing),
+        opening_kills: side.opening_kills,
+        opening_deaths: side.opening_deaths,
+        trade_kills: side.trade_kills,
+        traded_deaths: side.traded_deaths,
+        multi_kills: side.multi_kills,
+        clutches: side.clutches,
+        clutch_wins,
     }
 }
 
@@ -1335,16 +1452,6 @@ fn finalize_player_stats(acc: PlayerAccum) -> PlayerStats {
     } else {
         0.0
     };
-    let ct_avg_swing = if acc.ct.rounds > 0 {
-        acc.ct.swing_sum / acc.ct.rounds as f64
-    } else {
-        0.0
-    };
-    let t_avg_swing = if acc.t.rounds > 0 {
-        acc.t.swing_sum / acc.t.rounds as f64
-    } else {
-        0.0
-    };
 
     let (rating, rating_breakdown) = compute_rating(RatingInput {
         rounds_played: rounds,
@@ -1356,25 +1463,12 @@ fn finalize_player_stats(acc: PlayerAccum) -> PlayerStats {
         round_swing_percent: avg_swing,
     });
 
-    let (ct_rating, _) = compute_rating(RatingInput {
-        rounds_played: acc.ct.rounds,
-        kills: acc.ct.kills,
-        deaths: acc.ct.deaths,
-        damage: acc.ct.damage,
-        kast_rounds: acc.ct.kast_rounds,
-        multi_kills: MultiKillsRef::from(&acc.ct.multi_kills),
-        round_swing_percent: ct_avg_swing,
-    });
-
-    let (t_rating, _) = compute_rating(RatingInput {
-        rounds_played: acc.t.rounds,
-        kills: acc.t.kills,
-        deaths: acc.t.deaths,
-        damage: acc.t.damage,
-        kast_rounds: acc.t.kast_rounds,
-        multi_kills: MultiKillsRef::from(&acc.t.multi_kills),
-        round_swing_percent: t_avg_swing,
-    });
+    let ct_stats = finalize_side_stats(acc.ct);
+    let t_stats = finalize_side_stats(acc.t);
+    let ct_rating = ct_stats.rating;
+    let t_rating = t_stats.rating;
+    let ct_round_swing_percent = ct_stats.round_swing_percent;
+    let t_round_swing_percent = t_stats.round_swing_percent;
 
     let clutch_wins = acc.clutches.v1
         + acc.clutches.v2
@@ -1404,8 +1498,8 @@ fn finalize_player_stats(acc: PlayerAccum) -> PlayerStats {
         rating,
         rating_breakdown,
         round_swing_percent: round2(avg_swing),
-        ct_round_swing_percent: round2(ct_avg_swing),
-        t_round_swing_percent: round2(t_avg_swing),
+        ct_round_swing_percent,
+        t_round_swing_percent,
         opening_kills: acc.opening_kills,
         opening_deaths: acc.opening_deaths,
         trade_kills: acc.trade_kills,
@@ -1415,6 +1509,8 @@ fn finalize_player_stats(acc: PlayerAccum) -> PlayerStats {
         clutch_wins,
         ct_rating,
         t_rating,
+        ct_stats: Some(ct_stats),
+        t_stats: Some(t_stats),
         round_swings: acc.round_swings,
     }
 }

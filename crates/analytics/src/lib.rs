@@ -587,12 +587,18 @@ mod tests {
             sum_swing
         );
 
+        assert_side_stats_invariants(&analysis);
+
         // Verify all floats across players and aim_stats are finite, aligned, and realistic.
         for (p, aim) in analysis.players.iter().zip(analysis.aim_stats.iter()) {
             assert_eq!(p.steam_id, aim.steam_id);
             assert!(p.rating.is_finite() && p.rating > 0.0);
             assert!(p.ct_rating.is_finite() && p.ct_rating > 0.0);
             assert!(p.t_rating.is_finite() && p.t_rating > 0.0);
+            let ct = p.ct_stats.as_ref().expect("sample player ct_stats");
+            let t = p.t_stats.as_ref().expect("sample player t_stats");
+            assert_eq!(ct.rounds_played, 12, "{} expected 12 CT rounds", p.name);
+            assert_eq!(t.rounds_played, 12, "{} expected 12 T rounds", p.name);
             assert!(p.adr.is_finite() && p.adr > 0.0);
             assert!(p.kast_percent.is_finite() && (0.0..=100.0).contains(&p.kast_percent));
             assert!(p.round_swing_percent.is_finite());
@@ -1148,6 +1154,807 @@ mod tests {
             json.len() < 800 * 1024,
             "sample MatchAnalysis JSON too large: {} bytes (limit 819200)",
             json.len()
+        );
+    }
+
+    fn assert_side_floats_finite(label: &str, s: &SidePlayerStats) {
+        assert!(s.hs_percent.is_finite(), "{} hs_percent non-finite", label);
+        assert!(s.adr.is_finite(), "{} adr non-finite", label);
+        assert!(
+            s.kast_percent.is_finite() && (0.0..=100.0).contains(&s.kast_percent),
+            "{} kast_percent invalid: {}",
+            label,
+            s.kast_percent
+        );
+        assert!(s.kpr.is_finite(), "{} kpr non-finite", label);
+        assert!(s.dpr.is_finite(), "{} dpr non-finite", label);
+        assert!(s.kd_ratio.is_finite(), "{} kd_ratio non-finite", label);
+        assert!(s.rating.is_finite(), "{} rating non-finite", label);
+        assert!(
+            s.round_swing_percent.is_finite(),
+            "{} round_swing_percent non-finite",
+            label
+        );
+        assert!(
+            s.rating_breakdown.kills_rating.is_finite()
+                && s.rating_breakdown.damage_rating.is_finite()
+                && s.rating_breakdown.survival_rating.is_finite()
+                && s.rating_breakdown.kast_rating.is_finite()
+                && s.rating_breakdown.multi_kill_rating.is_finite()
+                && s.rating_breakdown.round_swing_rating.is_finite(),
+            "{} rating_breakdown contains non-finite value",
+            label
+        );
+    }
+
+    fn assert_side_stats_invariants(analysis: &MatchAnalysis) {
+        for p in &analysis.players {
+            let ct = p
+                .ct_stats
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} missing ct_stats", p.name));
+            let t = p
+                .t_stats
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} missing t_stats", p.name));
+
+            assert_side_floats_finite(&format!("{} CT", p.name), ct);
+            assert_side_floats_finite(&format!("{} T", p.name), t);
+
+            assert_eq!(
+                ct.rounds_played + t.rounds_played,
+                p.round_swings.len() as u32,
+                "{} rounds_played split mismatch",
+                p.name
+            );
+            assert_eq!(ct.kills + t.kills, p.kills, "{} kills split mismatch", p.name);
+            assert_eq!(ct.deaths + t.deaths, p.deaths, "{} deaths split mismatch", p.name);
+            assert_eq!(ct.assists + t.assists, p.assists, "{} assists split mismatch", p.name);
+            assert_eq!(
+                ct.flash_assists + t.flash_assists,
+                p.flash_assists,
+                "{} flash_assists split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.headshots + t.headshots,
+                p.headshots,
+                "{} headshots split mismatch",
+                p.name
+            );
+            assert_eq!(ct.damage + t.damage, p.damage, "{} damage split mismatch", p.name);
+            assert_eq!(
+                ct.utility_damage + t.utility_damage,
+                p.utility_damage,
+                "{} utility_damage split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.enemies_flashed + t.enemies_flashed,
+                p.enemies_flashed,
+                "{} enemies_flashed split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.opening_kills + t.opening_kills,
+                p.opening_kills,
+                "{} opening_kills split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.opening_deaths + t.opening_deaths,
+                p.opening_deaths,
+                "{} opening_deaths split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.trade_kills + t.trade_kills,
+                p.trade_kills,
+                "{} trade_kills split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.traded_deaths + t.traded_deaths,
+                p.traded_deaths,
+                "{} traded_deaths split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.multi_kills.k2 + t.multi_kills.k2,
+                p.multi_kills.k2,
+                "{} multi_kills.k2 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.multi_kills.k3 + t.multi_kills.k3,
+                p.multi_kills.k3,
+                "{} multi_kills.k3 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.multi_kills.k4 + t.multi_kills.k4,
+                p.multi_kills.k4,
+                "{} multi_kills.k4 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.multi_kills.k5 + t.multi_kills.k5,
+                p.multi_kills.k5,
+                "{} multi_kills.k5 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.clutches.v1 + t.clutches.v1,
+                p.clutches.v1,
+                "{} clutches.v1 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.clutches.v2 + t.clutches.v2,
+                p.clutches.v2,
+                "{} clutches.v2 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.clutches.v3 + t.clutches.v3,
+                p.clutches.v3,
+                "{} clutches.v3 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.clutches.v4 + t.clutches.v4,
+                p.clutches.v4,
+                "{} clutches.v4 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.clutches.v5 + t.clutches.v5,
+                p.clutches.v5,
+                "{} clutches.v5 split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.clutches.attempts + t.clutches.attempts,
+                p.clutches.attempts,
+                "{} clutches.attempts split mismatch",
+                p.name
+            );
+            assert_eq!(
+                ct.clutch_wins + t.clutch_wins,
+                p.clutch_wins,
+                "{} clutch_wins split mismatch",
+                p.name
+            );
+            assert_eq!(ct.kd_diff + t.kd_diff, p.kd_diff, "{} kd_diff split mismatch", p.name);
+            assert_eq!(ct.rating, p.ct_rating, "{} ct_stats.rating != ct_rating", p.name);
+            assert_eq!(t.rating, p.t_rating, "{} t_stats.rating != t_rating", p.name);
+            assert_eq!(
+                ct.round_swing_percent, p.ct_round_swing_percent,
+                "{} ct_stats.round_swing_percent != ct_round_swing_percent",
+                p.name
+            );
+            assert_eq!(
+                t.round_swing_percent, p.t_round_swing_percent,
+                "{} t_stats.round_swing_percent != t_round_swing_percent",
+                p.name
+            );
+        }
+    }
+
+    #[test]
+    fn per_side_stats_split_accurately_across_halves_and_preserve_overall_invariants() {
+        let mut r1_kill_a1_b2 =
+            mk_kill(1992, 15.5, Some("a1"), "b2", Some(Side::Ct), Side::T, None, false);
+        r1_kill_a1_b2.headshot = false;
+        let mut r1_kill_b3_a1 =
+            mk_kill(2280, 20.0, Some("b3"), "a1", Some(Side::T), Side::Ct, None, false);
+        r1_kill_b3_a1.headshot = false;
+        let mut r1_kill_b3_a3 =
+            mk_kill(2536, 24.0, Some("b3"), "a3", Some(Side::T), Side::Ct, None, false);
+        r1_kill_b3_a3.headshot = false;
+
+        // Round 1 (Half 1): Team A = CT, Team B = T, Team A wins via a5 1v3 clutch.
+        let round1 = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 4500,
+            duration_seconds: 54.69,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            flashes: vec![
+                // Valid enemy flash (>= 1.0s)
+                ParsedFlash {
+                    tick: 1580,
+                    time_seconds: 9.0,
+                    attacker_steam_id: "a2".into(),
+                    victim_steam_id: "b1".into(),
+                    attacker_side: Side::Ct,
+                    victim_side: Side::T,
+                    blind_duration: 2.2,
+                },
+                // Short flash (< 1.0s) -> excluded from enemies_flashed
+                ParsedFlash {
+                    tick: 1585,
+                    time_seconds: 9.1,
+                    attacker_steam_id: "a2".into(),
+                    victim_steam_id: "b2".into(),
+                    attacker_side: Side::Ct,
+                    victim_side: Side::T,
+                    blind_duration: 0.5,
+                },
+            ],
+            damages: vec![
+                mk_dmg(1600, 9.4, "a2", "b1", Side::Ct, Side::T, 45, "hegrenade", Hitgroup::Generic),
+                mk_dmg(1640, 10.0, "a1", "b1", Side::Ct, Side::T, 55, "m4a1", Hitgroup::Head),
+                mk_dmg(1832, 13.0, "b2", "a2", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(1992, 15.5, "a1", "b2", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Chest),
+                mk_dmg(2280, 20.0, "b3", "a1", Side::T, Side::Ct, 100, "ak47", Hitgroup::Chest),
+                mk_dmg(2536, 24.0, "b3", "a3", Side::T, Side::Ct, 100, "ak47", Hitgroup::Chest),
+                mk_dmg(2792, 28.0, "b3", "a4", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(3048, 32.0, "a5", "b3", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(3240, 35.0, "a5", "b4", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(3432, 38.0, "a5", "b5", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+            ],
+            kills: vec![
+                mk_kill(1640, 10.0, Some("a1"), "b1", Some(Side::Ct), Side::T, Some("a2"), true),
+                mk_kill(1832, 13.0, Some("b2"), "a2", Some(Side::T), Side::Ct, None, false),
+                r1_kill_a1_b2,
+                r1_kill_b3_a1,
+                r1_kill_b3_a3,
+                mk_kill(2792, 28.0, Some("b3"), "a4", Some(Side::T), Side::Ct, None, false),
+                mk_kill(3048, 32.0, Some("a5"), "b3", Some(Side::Ct), Side::T, None, false),
+                mk_kill(3240, 35.0, Some("a5"), "b4", Some(Side::Ct), Side::T, None, false),
+                mk_kill(3432, 38.0, Some("a5"), "b5", Some(Side::Ct), Side::T, None, false),
+            ],
+            shots: vec![],
+            spotted_events: vec![],
+            bomb_events: vec![],
+            replay: None,
+        };
+
+        let mut r2_kill_a1_b5 =
+            mk_kill(8496, 39.0, Some("a1"), "b5", Some(Side::T), Side::Ct, None, false);
+        r2_kill_a1_b5.headshot = false;
+
+        // Round 2 (Half 2 side swap): Team A = T, Team B = CT, Team A wins via a1 1v4 Ace!
+        let round2 = ParsedRound {
+            round_number: 2,
+            ct_team: TeamId::B,
+            t_team: TeamId::A,
+            winner: TeamId::A,
+            winner_side: Side::T,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 6000,
+            end_tick: 9000,
+            duration_seconds: 46.88,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            flashes: vec![
+                ParsedFlash {
+                    tick: 6580,
+                    time_seconds: 9.0,
+                    attacker_steam_id: "a1".into(),
+                    victim_steam_id: "b1".into(),
+                    attacker_side: Side::T,
+                    victim_side: Side::Ct,
+                    blind_duration: 1.8,
+                },
+                ParsedFlash {
+                    tick: 6582,
+                    time_seconds: 9.1,
+                    attacker_steam_id: "a1".into(),
+                    victim_steam_id: "b2".into(),
+                    attacker_side: Side::T,
+                    victim_side: Side::Ct,
+                    blind_duration: 1.5,
+                },
+            ],
+            damages: vec![
+                mk_dmg(6600, 9.4, "a1", "b1", Side::T, Side::Ct, 30, "inferno", Hitgroup::Generic),
+                mk_dmg(6640, 10.0, "a1", "b1", Side::T, Side::Ct, 70, "ak47", Hitgroup::Head),
+                mk_dmg(6960, 15.0, "b2", "a2", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(7344, 21.0, "b2", "a3", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(7536, 24.0, "b2", "a4", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(7728, 27.0, "b2", "a5", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(7920, 30.0, "a1", "b2", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(8112, 33.0, "a1", "b3", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(8304, 36.0, "a1", "b4", Side::T, Side::Ct, 100, "ak47", Hitgroup::Head),
+                mk_dmg(8496, 39.0, "a1", "b5", Side::T, Side::Ct, 100, "ak47", Hitgroup::Chest),
+            ],
+            kills: vec![
+                mk_kill(6640, 10.0, Some("a1"), "b1", Some(Side::T), Side::Ct, None, false),
+                mk_kill(6960, 15.0, Some("b2"), "a2", Some(Side::Ct), Side::T, None, false),
+                mk_kill(7344, 21.0, Some("b2"), "a3", Some(Side::Ct), Side::T, None, false),
+                mk_kill(7536, 24.0, Some("b2"), "a4", Some(Side::Ct), Side::T, None, false),
+                mk_kill(7728, 27.0, Some("b2"), "a5", Some(Side::Ct), Side::T, None, false),
+                mk_kill(7920, 30.0, Some("a1"), "b2", Some(Side::T), Side::Ct, None, false),
+                mk_kill(8112, 33.0, Some("a1"), "b3", Some(Side::T), Side::Ct, None, false),
+                mk_kill(8304, 36.0, Some("a1"), "b4", Some(Side::T), Side::Ct, None, false),
+                r2_kill_a1_b5,
+            ],
+            shots: vec![],
+            spotted_events: vec![],
+            bomb_events: vec![],
+            replay: None,
+        };
+
+        let parsed = ParsedMatch {
+            filename: "multi_half_sides.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 101.57,
+            file_size_bytes: 2048,
+            parse_time_ms: 2,
+            team_a_name: "Alpha".into(),
+            team_b_name: "Bravo".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round1, round2],
+        };
+
+        let analysis = analyze_match(&parsed);
+        assert_side_stats_invariants(&analysis);
+
+        let find = |id: &str| analysis.players.iter().find(|p| p.steam_id == id).unwrap();
+
+        // a1: distinct CT vs T splits across both halves.
+        let a1 = find("a1");
+        let a1_ct = a1.ct_stats.as_ref().unwrap();
+        let a1_t = a1.t_stats.as_ref().unwrap();
+        assert_eq!(a1_ct.rounds_played, 1);
+        assert_eq!(a1_ct.kills, 2);
+        assert_eq!(a1_ct.deaths, 1);
+        assert_eq!(a1_ct.headshots, 1);
+        assert_eq!(a1_ct.hs_percent, 50.0);
+        assert_eq!(a1_ct.damage, 155);
+        assert_eq!(a1_ct.adr, 155.0);
+        assert_eq!(a1_ct.utility_damage, 0);
+        assert_eq!(a1_ct.enemies_flashed, 0);
+        assert_eq!(a1_ct.opening_kills, 1);
+        assert_eq!(a1_ct.trade_kills, 1);
+        assert_eq!(a1_ct.multi_kills.k2, 1);
+        assert_eq!(a1_ct.multi_kills.k5, 0);
+        assert_eq!(a1_ct.clutches.attempts, 0);
+        assert_eq!(a1_ct.clutch_wins, 0);
+
+        assert_eq!(a1_t.rounds_played, 1);
+        assert_eq!(a1_t.kills, 5);
+        assert_eq!(a1_t.deaths, 0);
+        assert_eq!(a1_t.headshots, 4);
+        assert_eq!(a1_t.hs_percent, 80.0);
+        assert_eq!(a1_t.damage, 500);
+        assert_eq!(a1_t.adr, 500.0);
+        assert_eq!(a1_t.utility_damage, 30);
+        assert_eq!(a1_t.enemies_flashed, 2);
+        assert_eq!(a1_t.opening_kills, 1);
+        assert_eq!(a1_t.trade_kills, 1);
+        assert_eq!(a1_t.multi_kills.k2, 0);
+        assert_eq!(a1_t.multi_kills.k5, 1);
+        assert_eq!(a1_t.clutches.attempts, 1);
+        assert_eq!(a1_t.clutches.v4, 1);
+        assert_eq!(a1_t.clutch_wins, 1);
+
+        // a2: CT utility/assist/flash/traded stats vs quiet T round.
+        let a2 = find("a2");
+        let a2_ct = a2.ct_stats.as_ref().unwrap();
+        let a2_t = a2.t_stats.as_ref().unwrap();
+        assert_eq!(a2_ct.assists, 1);
+        assert_eq!(a2_ct.flash_assists, 1);
+        assert_eq!(a2_ct.utility_damage, 45);
+        assert_eq!(a2_ct.enemies_flashed, 1);
+        assert_eq!(a2_ct.traded_deaths, 1);
+        assert_eq!(a2_ct.kast_percent, 100.0);
+        assert_eq!(a2_t.assists, 0);
+        assert_eq!(a2_t.flash_assists, 0);
+        assert_eq!(a2_t.utility_damage, 0);
+        assert_eq!(a2_t.enemies_flashed, 0);
+        assert_eq!(a2_t.traded_deaths, 0);
+        assert_eq!(a2_t.kast_percent, 0.0);
+
+        // a5: CT 1v3 clutch + 3K vs T traded death.
+        let a5 = find("a5");
+        let a5_ct = a5.ct_stats.as_ref().unwrap();
+        let a5_t = a5.t_stats.as_ref().unwrap();
+        assert_eq!(a5_ct.multi_kills.k3, 1);
+        assert_eq!(a5_ct.clutches.v3, 1);
+        assert_eq!(a5_ct.clutches.attempts, 1);
+        assert_eq!(a5_ct.clutch_wins, 1);
+        assert_eq!(a5_t.traded_deaths, 1);
+        assert_eq!(a5_t.clutch_wins, 0);
+
+        // b2: T 1K in half 1 vs CT 4K in half 2.
+        let b2 = find("b2");
+        let b2_ct = b2.ct_stats.as_ref().unwrap();
+        let b2_t = b2.t_stats.as_ref().unwrap();
+        assert_eq!(b2_t.kills, 1);
+        assert_eq!(b2_t.multi_kills.k4, 0);
+        assert_eq!(b2_ct.kills, 4);
+        assert_eq!(b2_ct.multi_kills.k4, 1);
+    }
+
+    #[test]
+    fn zero_round_side_stats_are_zero_and_finite() {
+        // 1-round match: Team A only plays CT (0 T rounds), Team B only plays T (0 CT rounds).
+        let round = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 4000,
+            duration_seconds: 46.88,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            damages: vec![
+                mk_dmg(1500, 7.8, "a1", "b1", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(1700, 10.9, "a1", "b2", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+                mk_dmg(1900, 14.1, "a2", "b3", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Chest),
+                mk_dmg(2100, 17.2, "a2", "b4", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Chest),
+                mk_dmg(2300, 20.3, "a3", "b5", Side::Ct, Side::T, 100, "m4a1", Hitgroup::Head),
+            ],
+            kills: vec![
+                mk_kill(1500, 7.8, Some("a1"), "b1", Some(Side::Ct), Side::T, None, false),
+                mk_kill(1700, 10.9, Some("a1"), "b2", Some(Side::Ct), Side::T, None, false),
+                mk_kill(1900, 14.1, Some("a2"), "b3", Some(Side::Ct), Side::T, None, false),
+                mk_kill(2100, 17.2, Some("a2"), "b4", Some(Side::Ct), Side::T, None, false),
+                mk_kill(2300, 20.3, Some("a3"), "b5", Some(Side::Ct), Side::T, None, false),
+            ],
+            shots: vec![],
+            spotted_events: vec![],
+            flashes: vec![],
+            bomb_events: vec![],
+            replay: None,
+        };
+
+        let parsed = ParsedMatch {
+            filename: "single_side_only.dem".into(),
+            map_name: "de_inferno".into(),
+            tickrate: 64.0,
+            duration_seconds: 46.88,
+            file_size_bytes: 512,
+            parse_time_ms: 1,
+            team_a_name: "TeamA".into(),
+            team_b_name: "TeamB".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![round],
+        };
+
+        let analysis = analyze_match(&parsed);
+        assert_side_stats_invariants(&analysis);
+
+        for p in &analysis.players {
+            let ct = p.ct_stats.as_ref().unwrap();
+            let t = p.t_stats.as_ref().unwrap();
+            let (played, empty) = match p.team {
+                TeamId::A => (ct, t),
+                TeamId::B => (t, ct),
+            };
+
+            assert_eq!(played.rounds_played, 1);
+            assert_eq!(empty.rounds_played, 0);
+            assert_eq!(empty.kills, 0);
+            assert_eq!(empty.deaths, 0);
+            assert_eq!(empty.damage, 0);
+            assert_eq!(empty.rating, 0.0);
+            assert_eq!(empty.adr, 0.0);
+            assert_eq!(empty.kast_percent, 0.0);
+            assert_eq!(empty.kpr, 0.0);
+            assert_eq!(empty.dpr, 0.0);
+            assert_eq!(empty.hs_percent, 0.0);
+            assert_eq!(empty.kd_ratio, 0.0);
+            assert_eq!(empty.kd_diff, 0);
+            assert_eq!(empty.round_swing_percent, 0.0);
+            assert_eq!(empty.rating_breakdown, RatingBreakdown::default());
+        }
+
+        let json = serde_json::to_string(&analysis).expect("serialize zero-round side analysis");
+        assert!(!json.contains("NaN"));
+        let roundtrip: MatchAnalysis =
+            serde_json::from_str(&json).expect("deserialize zero-round side analysis");
+        assert_eq!(roundtrip, analysis);
+    }
+
+    #[test]
+    fn aim_ttd_ttk_recalibration_handles_mid_spray_spots_sub200ms_prefires_and_spray_skew() {
+        // 64 tick => 1 tick = 15.625ms.
+        // Round 1 verifies:
+        // (a1) Late mid-spray spotted event after burst start is ignored and coalesced back to
+        //      the genuine earlier encounter spot instead of producing a bogus ~156ms TTD.
+        // (a2) Blind spray with ONLY a late mid-spray spot after burst start yields None (not ~156ms).
+        // (b)  Sub-200ms prefires/smoke-clips (156.25ms, 187.5ms) are filtered out for a3,
+        //      while a4's 203.125ms (13-tick) engagement just above MIN_TTD_MS is retained.
+        let round1 = ParsedRound {
+            round_number: 1,
+            ct_team: TeamId::A,
+            t_team: TeamId::B,
+            winner: TeamId::A,
+            winner_side: Side::Ct,
+            end_reason: RoundEndReason::Elimination,
+            freeze_end_tick: 1000,
+            end_tick: 6000,
+            duration_seconds: 78.13,
+            ct_equip_value: 25000,
+            t_equip_value: 25000,
+            spotted_events: vec![
+                // a1 -> b1: real encounter spot at 2000, brief cover flicker at 2020 (+312.5ms),
+                // and a late mid-spray spot at 2038 (after burst opening shot 2032!).
+                ParsedSpottedEvent {
+                    tick: 2000,
+                    time_seconds: 15.625,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b1".into(),
+                },
+                ParsedSpottedEvent {
+                    tick: 2020,
+                    time_seconds: 15.9375,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b1".into(),
+                },
+                ParsedSpottedEvent {
+                    tick: 2038,
+                    time_seconds: 16.21875,
+                    spotter_steam_id: "a1".into(),
+                    spotted_steam_id: "b1".into(),
+                },
+                // a2 -> b2: ONLY a late mid-spray spot at 3006 (after blind burst started at 3000).
+                ParsedSpottedEvent {
+                    tick: 3006,
+                    time_seconds: 31.34375,
+                    spotter_steam_id: "a2".into(),
+                    spotted_steam_id: "b2".into(),
+                },
+                // a3 -> b3 & b4: sub-200ms prefires (10 ticks = 156.25ms, 12 ticks = 187.5ms).
+                ParsedSpottedEvent {
+                    tick: 4000,
+                    time_seconds: 46.875,
+                    spotter_steam_id: "a3".into(),
+                    spotted_steam_id: "b3".into(),
+                },
+                ParsedSpottedEvent {
+                    tick: 4500,
+                    time_seconds: 54.6875,
+                    spotter_steam_id: "a3".into(),
+                    spotted_steam_id: "b4".into(),
+                },
+                // a4 -> b5: just above MIN_TTD_MS (13 ticks = 203.125ms).
+                ParsedSpottedEvent {
+                    tick: 5000,
+                    time_seconds: 62.5,
+                    spotter_steam_id: "a4".into(),
+                    spotted_steam_id: "b5".into(),
+                },
+            ],
+            shots: vec![
+                // a1 burst: opens at 2032 (miss), 2038 (miss), 2048 (first hit), 2064 (kill).
+                mk_shot(2032, 16.125, "a1", Side::Ct, "ak47", Some(10.0), Some(true)),
+                mk_shot(2038, 16.21875, "a1", Side::Ct, "ak47", Some(10.0), Some(true)),
+                mk_shot(2048, 16.375, "a1", Side::Ct, "ak47", Some(10.0), Some(true)),
+                mk_shot(2064, 16.625, "a1", Side::Ct, "ak47", Some(10.0), Some(true)),
+                // a2 blind spray: opens at 3000, 3006, hits at 3016 (10 ticks after late spot 3006).
+                mk_shot(3000, 31.25, "a2", Side::Ct, "ak47", Some(10.0), Some(true)),
+                mk_shot(3006, 31.34375, "a2", Side::Ct, "ak47", Some(10.0), Some(true)),
+                mk_shot(3016, 31.5, "a2", Side::Ct, "ak47", Some(10.0), Some(true)),
+                // a3 sub-200ms prefires.
+                mk_shot(4010, 47.03125, "a3", Side::Ct, "ak47", Some(10.0), Some(true)),
+                mk_shot(4512, 54.875, "a3", Side::Ct, "ak47", Some(10.0), Some(true)),
+                // a4 203.125ms valid engagement.
+                mk_shot(5013, 62.703125, "a4", Side::Ct, "ak47", Some(10.0), Some(true)),
+            ],
+            damages: vec![
+                mk_dmg(2048, 16.375, "a1", "b1", Side::Ct, Side::T, 30, "ak47", Hitgroup::Chest),
+                mk_dmg(2064, 16.625, "a1", "b1", Side::Ct, Side::T, 70, "ak47", Hitgroup::Head),
+                mk_dmg(3016, 31.5, "a2", "b2", Side::Ct, Side::T, 100, "ak47", Hitgroup::Head),
+                mk_dmg(4010, 47.03125, "a3", "b3", Side::Ct, Side::T, 100, "ak47", Hitgroup::Head),
+                mk_dmg(4512, 54.875, "a3", "b4", Side::Ct, Side::T, 100, "ak47", Hitgroup::Head),
+                mk_dmg(5013, 62.703125, "a4", "b5", Side::Ct, Side::T, 100, "ak47", Hitgroup::Head),
+            ],
+            kills: vec![
+                mk_kill(2064, 16.625, Some("a1"), "b1", Some(Side::Ct), Side::T, None, false),
+                mk_kill(3016, 31.5, Some("a2"), "b2", Some(Side::Ct), Side::T, None, false),
+                mk_kill(4010, 47.03125, Some("a3"), "b3", Some(Side::Ct), Side::T, None, false),
+                mk_kill(4512, 54.875, Some("a3"), "b4", Some(Side::Ct), Side::T, None, false),
+                mk_kill(5013, 62.703125, Some("a4"), "b5", Some(Side::Ct), Side::T, None, false),
+            ],
+            flashes: vec![],
+            bomb_events: vec![],
+            replay: None,
+        };
+
+        // Rounds 2 & 3 verify (c): a5 gets 10 kills total across 2 rounds — 6 instant 1-taps
+        // (60% > 50%, TTD = TTK = 500.0ms) and 4 multi-hit spray kills (TTD = 500.0ms,
+        // TTK = 875.0ms). 10%-trimmed mean must lift TTK strictly above TTD (no median collapse).
+        let build_a5_skew_round = |round_number: u32, base_tick: i32| -> ParsedRound {
+            let mut spotted_events = Vec::new();
+            let mut shots = Vec::new();
+            let mut damages = Vec::new();
+            let mut kills = Vec::new();
+
+            let victims = ["b1", "b2", "b3", "b4", "b5"];
+            for (i, &vic) in victims.iter().enumerate() {
+                let spot_tick = base_tick + 500 + (i as i32) * 400;
+                let first_hit_tick = spot_tick + 32; // 500.0ms TTD
+                let spot_sec = f64::from(spot_tick - base_tick) / 64.0;
+                let hit_sec = f64::from(first_hit_tick - base_tick) / 64.0;
+
+                spotted_events.push(ParsedSpottedEvent {
+                    tick: spot_tick,
+                    time_seconds: spot_sec,
+                    spotter_steam_id: "a5".into(),
+                    spotted_steam_id: vic.into(),
+                });
+                shots.push(mk_shot(
+                    first_hit_tick,
+                    hit_sec,
+                    "a5",
+                    Side::Ct,
+                    "ak47",
+                    Some(10.0),
+                    Some(true),
+                ));
+
+                if i < 3 {
+                    // 3 instant 1-taps per round (60% of kills).
+                    damages.push(mk_dmg(
+                        first_hit_tick,
+                        hit_sec,
+                        "a5",
+                        vic,
+                        Side::Ct,
+                        Side::T,
+                        100,
+                        "ak47",
+                        Hitgroup::Head,
+                    ));
+                    kills.push(mk_kill(
+                        first_hit_tick,
+                        hit_sec,
+                        Some("a5"),
+                        vic,
+                        Some(Side::Ct),
+                        Side::T,
+                        None,
+                        false,
+                    ));
+                } else {
+                    // 2 multi-hit spray kills per round (+24 ticks = +375.0ms => 875.0ms TTK).
+                    let kill_tick = first_hit_tick + 24;
+                    let kill_sec = f64::from(kill_tick - base_tick) / 64.0;
+                    shots.push(mk_shot(
+                        first_hit_tick + 12,
+                        f64::from(first_hit_tick + 12 - base_tick) / 64.0,
+                        "a5",
+                        Side::Ct,
+                        "ak47",
+                        Some(10.0),
+                        Some(true),
+                    ));
+                    shots.push(mk_shot(
+                        kill_tick,
+                        kill_sec,
+                        "a5",
+                        Side::Ct,
+                        "ak47",
+                        Some(10.0),
+                        Some(true),
+                    ));
+                    damages.push(mk_dmg(
+                        first_hit_tick,
+                        hit_sec,
+                        "a5",
+                        vic,
+                        Side::Ct,
+                        Side::T,
+                        35,
+                        "ak47",
+                        Hitgroup::Chest,
+                    ));
+                    damages.push(mk_dmg(
+                        kill_tick,
+                        kill_sec,
+                        "a5",
+                        vic,
+                        Side::Ct,
+                        Side::T,
+                        65,
+                        "ak47",
+                        Hitgroup::Chest,
+                    ));
+                    kills.push(mk_kill(
+                        kill_tick,
+                        kill_sec,
+                        Some("a5"),
+                        vic,
+                        Some(Side::Ct),
+                        Side::T,
+                        None,
+                        false,
+                    ));
+                }
+            }
+
+            ParsedRound {
+                round_number,
+                ct_team: TeamId::A,
+                t_team: TeamId::B,
+                winner: TeamId::A,
+                winner_side: Side::Ct,
+                end_reason: RoundEndReason::Elimination,
+                freeze_end_tick: base_tick,
+                end_tick: base_tick + 3000,
+                duration_seconds: 46.88,
+                ct_equip_value: 25000,
+                t_equip_value: 25000,
+                spotted_events,
+                shots,
+                damages,
+                kills,
+                flashes: vec![],
+                bomb_events: vec![],
+                replay: None,
+            }
+        };
+
+        let parsed = ParsedMatch {
+            filename: "ttd_ttk_recalibration.dem".into(),
+            map_name: "de_mirage".into(),
+            tickrate: 64.0,
+            duration_seconds: 171.89,
+            file_size_bytes: 2048,
+            parse_time_ms: 2,
+            team_a_name: "A".into(),
+            team_b_name: "B".into(),
+            team_a_starting_side: Side::Ct,
+            players: ten_players(),
+            rounds: vec![
+                round1,
+                build_a5_skew_round(2, 10_000),
+                build_a5_skew_round(3, 20_000),
+            ],
+        };
+
+        let analysis = analyze_match(&parsed);
+        let aim_for = |id: &str| analysis.aim_stats.iter().find(|p| p.steam_id == id).unwrap();
+
+        // (a1) Late mid-spray spot (2038 > burst start 2032) ignored; debounce coalesces 2020 -> 2000.
+        //      TTD = (2048 - 2000) * 15.625 = 750.0ms, TTK = (2064 - 2000) * 15.625 = 1000.0ms.
+        let a1 = aim_for("a1");
+        assert_eq!(a1.avg_time_to_damage_ms, Some(750.0));
+        assert_eq!(a1.avg_time_to_kill_ms, Some(1000.0));
+
+        // (a2) Blind spray with only a late mid-spray spot yields None (never bogus ~156ms).
+        let a2 = aim_for("a2");
+        assert_eq!(a2.avg_time_to_damage_ms, None);
+        assert_eq!(a2.avg_time_to_kill_ms, None);
+
+        // (b) Sub-200ms prefires/smoke-clips filtered out; 203.125ms just above threshold kept.
+        let a3 = aim_for("a3");
+        assert_eq!(a3.avg_time_to_damage_ms, None);
+        assert_eq!(a3.avg_time_to_kill_ms, None);
+
+        let a4 = aim_for("a4");
+        assert_eq!(a4.avg_time_to_damage_ms, Some(203.1));
+        assert_eq!(a4.avg_time_to_kill_ms, Some(203.1));
+
+        // (c) 6 one-taps (500ms) + 4 multi-hit sprays (875ms): 10%-trimmed mean drops 1 min & 1 max
+        //     => (5 * 500.0 + 3 * 875.0) / 8 = 640.625 -> 640.6ms > 500.0ms (no median collapse!).
+        let a5 = aim_for("a5");
+        let a5_ttd = a5.avg_time_to_damage_ms.expect("a5 TTD present");
+        let a5_ttk = a5.avg_time_to_kill_ms.expect("a5 TTK present");
+        assert_eq!(a5_ttd, 500.0);
+        assert_eq!(a5_ttk, 640.6);
+        assert!(
+            a5_ttk > a5_ttd + 100.0,
+            "expected multi-hit sprays to lift TTK ({}) well above TTD ({}) despite 60% 1-taps",
+            a5_ttk,
+            a5_ttd
         );
     }
 }

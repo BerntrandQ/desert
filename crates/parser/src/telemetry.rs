@@ -23,6 +23,11 @@ const FL_ONGROUND: u64 = 1;
 /// Minimum `m_flFlashDuration` (seconds) to mark a player as flashed (filters float noise).
 const FLASH_MIN_DURATION: f32 = 0.1;
 
+/// Average CS2 server `m_bSpottedByMask` radar-poll latency (~6 ticks at 64 Hz ≈ 94 ms).
+/// Source 2 updates spotted bitmasks on a throttled server interval and requires torso LOS,
+/// lagging first-pixel visual appearance compared to per-tick 3D hitbox raycasts.
+const SPOTTED_MASK_LATENCY_SECONDS: f64 = 0.095;
+
 /// Freeze-end player state snapshot used for team buy values and per-round side tracking.
 #[derive(Debug, Clone)]
 pub(crate) struct FreezeSnapshot {
@@ -309,6 +314,7 @@ pub(crate) fn extract_tick_telemetry(
     };
     let sample_step = (safe_tickrate / 8.0).round().max(1.0) as i32;
     let post_round_ticks = (3.0 * safe_tickrate) as i32;
+    let spot_latency_ticks = (SPOTTED_MASK_LATENCY_SECONDS * safe_tickrate).round() as i32;
 
     let class_filter: HashSet<&str> = HashSet::from([PLAYER_PAWN_CLASS, PLAYER_CONTROLLER_CLASS]);
     let property_plan = vec![
@@ -391,7 +397,6 @@ pub(crate) fn extract_tick_telemetry(
                         }
                     }
                 } else if k.has_spotted_mask() {
-                    let in_live_round = live_round_idx.is_some();
                     let mut owners: Option<HashMap<EntityId, &Entity>> = None;
 
                     for &idx in entities.updated_indices() {
@@ -404,9 +409,9 @@ pub(crate) fn extract_tick_telemetry(
                         let cur_mask = k.read_spotted_mask(pawn);
                         let prev_mask = prev_spotted.insert(pawn.id(), cur_mask);
 
-                        if !in_live_round {
+                        let Some(round_idx) = live_round_idx else {
                             continue;
-                        }
+                        };
                         let Some(prev_mask) = prev_mask else {
                             continue;
                         };
@@ -429,6 +434,10 @@ pub(crate) fn extract_tick_telemetry(
                         else {
                             continue;
                         };
+
+                        let est_visual_tick = tick
+                            .saturating_sub(spot_latency_ticks)
+                            .max(comp_rounds[round_idx].freeze_end_tick);
 
                         for slot in rising_spotted_slots(prev_mask, cur_mask) {
                             let Some(spotter_ctrl) = entities.get(slot as i32 + 1).filter(|e| {
@@ -453,7 +462,7 @@ pub(crate) fn extract_tick_telemetry(
                                 continue;
                             }
                             part.spotted_events.push(RawSpottedEvent {
-                                tick,
+                                tick: est_visual_tick,
                                 spotter_steam_id,
                                 spotted_steam_id: victim_steam_id,
                             });

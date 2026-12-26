@@ -91,13 +91,13 @@ const AIM_COLUMNS = [
     key: 'avgTimeToDamageMs',
     label: 'Time to Damage',
     defaultDir: 'asc',
-    tip: 'Median time (ms) from spotting an enemy to landing your first hit. Lower is faster.',
+    tip: 'Trimmed average time (ms) from spotting an enemy to landing your first hit (excludes extreme outliers). Lower is faster.',
   },
   {
     key: 'avgTimeToKillMs',
     label: 'Time to Kill',
     defaultDir: 'asc',
-    tip: 'Median time (ms) from spotting an enemy to finishing the kill. Lower is faster.',
+    tip: 'Trimmed average time (ms) from spotting an enemy to landing the fatal kill (excludes extreme outliers). Lower is faster.',
   },
   {
     key: 'headAccuracyPercent',
@@ -515,28 +515,104 @@ function teamDisplayName(teamCode) {
   return String(teamCode ?? '');
 }
 
-function getPlayerMetricBySide(player) {
-  if (state.sideFilter === 'CT') {
-    return {
-      rating: num(player.ctRating, player.rating),
-      swing: num(player.ctRoundSwingPercent, player.roundSwingPercent),
-    };
-  }
-  if (state.sideFilter === 'T') {
-    return {
-      rating: num(player.tRating, player.rating),
-      swing: num(player.tRoundSwingPercent, player.roundSwingPercent),
-    };
-  }
-  return {
-    rating: num(player.rating, 1.0),
-    swing: num(player.roundSwingPercent, 0),
-  };
+function totalMultiKills(source) {
+  const mk = source?.multiKills || {};
+  return num(mk.k2) + num(mk.k3) + num(mk.k4) + num(mk.k5);
 }
 
-function totalMultiKills(player) {
-  const mk = player.multiKills || {};
-  return num(mk.k2) + num(mk.k3) + num(mk.k4) + num(mk.k5);
+function getScoreboardView(player) {
+  const side = state.sideFilter;
+
+  if (side === 'CT' || side === 'T') {
+    const sideStats = side === 'CT' ? player.ctStats : player.tStats;
+    if (sideStats && typeof sideStats === 'object') {
+      const roundsPlayed = Math.max(0, Math.round(num(sideStats.roundsPlayed, 0)));
+      const noData = roundsPlayed === 0;
+      const kills = num(sideStats.kills, 0);
+      const deaths = num(sideStats.deaths, 0);
+      const multiKills = sideStats.multiKills || {};
+      const clutches = sideStats.clutches || {};
+      return {
+        hasSideStats: true,
+        roundsPlayed,
+        noData,
+        rating: noData ? null : num(sideStats.rating, 1.0),
+        swing: noData ? null : num(sideStats.roundSwingPercent, 0),
+        kills,
+        deaths,
+        kdRatio: noData ? null : deaths > 0 ? kills / deaths : kills,
+        kdDiff: Math.round(num(sideStats.kdDiff, kills - deaths)),
+        adr: noData ? null : num(sideStats.adr, 0),
+        kastPercent: noData ? null : num(sideStats.kastPercent, 0),
+        hsPercent: noData ? null : num(sideStats.hsPercent, 0),
+        openingKills: num(sideStats.openingKills, 0),
+        openingDeaths: num(sideStats.openingDeaths, 0),
+        multiKills,
+        multiKillTotal: totalMultiKills(sideStats),
+        clutches,
+        clutchWins: num(sideStats.clutchWins, 0),
+      };
+    }
+
+    // Legacy fallback for stored matches that predate ctStats / tStats
+    const kills = num(player.kills, 0);
+    const deaths = num(player.deaths, 0);
+    const multiKills = player.multiKills || {};
+    const clutches = player.clutches || {};
+    return {
+      hasSideStats: false,
+      roundsPlayed: null,
+      noData: false,
+      rating: side === 'CT' ? num(player.ctRating, player.rating) : num(player.tRating, player.rating),
+      swing:
+        side === 'CT'
+          ? num(player.ctRoundSwingPercent, player.roundSwingPercent)
+          : num(player.tRoundSwingPercent, player.roundSwingPercent),
+      kills,
+      deaths,
+      kdRatio: deaths > 0 ? kills / deaths : kills,
+      kdDiff: Math.round(num(player.kdDiff, kills - deaths)),
+      adr: num(player.adr, 0),
+      kastPercent: num(player.kastPercent, 0),
+      hsPercent: num(player.hsPercent, 0),
+      openingKills: num(player.openingKills, 0),
+      openingDeaths: num(player.openingDeaths, 0),
+      multiKills,
+      multiKillTotal: totalMultiKills(player),
+      clutches,
+      clutchWins: num(player.clutchWins, 0),
+    };
+  }
+
+  // Full match ('ALL')
+  const kills = num(player.kills, 0);
+  const deaths = num(player.deaths, 0);
+  const multiKills = player.multiKills || {};
+  const clutches = player.clutches || {};
+  const totalRounds =
+    player.ctStats && player.tStats
+      ? num(player.ctStats.roundsPlayed, 0) + num(player.tStats.roundsPlayed, 0)
+      : num(state.analysis?.matchInfo?.totalRounds, state.analysis?.rounds?.length || 0);
+  return {
+    hasSideStats: false,
+    roundsPlayed: totalRounds,
+    noData: false,
+    rating: num(player.rating, 1.0),
+    swing: num(player.roundSwingPercent, 0),
+    kills,
+    deaths,
+    kdRatio: deaths > 0 ? kills / deaths : kills,
+    kdDiff: Math.round(num(player.kdDiff, kills - deaths)),
+    adr: num(player.adr, 0),
+    kastPercent: num(player.kastPercent, 0),
+    hsPercent: num(player.hsPercent, 0),
+    openingKills: num(player.openingKills, 0),
+    openingDeaths: num(player.openingDeaths, 0),
+    multiKills,
+    multiKillTotal: totalMultiKills(player),
+    clutches,
+    clutchWins: num(player.clutchWins, 0),
+  };
 }
 
 function outcomeIconSvg(reasonKey) {
@@ -1286,33 +1362,77 @@ function renderHeaderAndChrome() {
 // 11. Scoreboard Renderer
 // ============================================================================
 
+const SCOREBOARD_SIDE_TIPS = {
+  rating: (side) =>
+    `${side}-side rating where 1.00 is average. Combines kills, damage, survival, KAST, multi-kills, and round swing on ${side} rounds.`,
+  swing: (side) =>
+    `Average shift in your team’s round win probability caused by your kills, deaths, and bomb plays on ${side} rounds.`,
+  kills: (side) => `Total kills and deaths recorded on ${side} rounds.`,
+  kdDiff: (side) => `Kill-to-death differential (kills minus deaths) on ${side} rounds.`,
+  adr: (side) => `Average Damage per Round dealt to opponents on ${side} rounds.`,
+  kastPercent: (side) =>
+    `Percentage of ${side} rounds where the player earned a Kill, Assist, Survived, or was Traded.`,
+  hsPercent: (side) => `Percentage of ${side}-side kills finished with a headshot.`,
+  openingDiff: (side) => `Opening duels on ${side} rounds: First Kills vs. First Deaths.`,
+  multiKills: (side) => `${side} rounds with two or more kills (2K, 3K, 4K, or Ace).`,
+  clutchWins: (side) => `Number of 1vX clutch situations won on ${side} rounds.`,
+};
+
+function resolveScoreboardColumns(sideLabel, hasFullSideStats) {
+  if (!sideLabel) return SCOREBOARD_COLUMNS;
+  return SCOREBOARD_COLUMNS.map((col) => {
+    if (!col.tip) return col;
+    if (hasFullSideStats) {
+      const tipBuilder = SCOREBOARD_SIDE_TIPS[col.key];
+      return {
+        ...col,
+        tipTitle: `${col.label} (${sideLabel} side)`,
+        tip: tipBuilder ? tipBuilder(sideLabel) : col.tip,
+      };
+    }
+    // Legacy match JSON without ctStats / tStats: only Rating & Round Swing are side-filtered
+    if (col.key === 'rating' || col.key === 'swing') {
+      const tipBuilder = SCOREBOARD_SIDE_TIPS[col.key];
+      return {
+        ...col,
+        label: `${sideLabel} ${col.label}`,
+        tipTitle: `${sideLabel} ${col.label}`,
+        tip: tipBuilder ? tipBuilder(sideLabel) : col.tip,
+      };
+    }
+    return col;
+  });
+}
+
 function getScoreboardSortValue(player, key) {
-  const { rating, swing } = getPlayerMetricBySide(player);
+  if (key === 'name') {
+    return String(player.name || '').toLowerCase();
+  }
+  const v = getScoreboardView(player);
+  if (v.noData) return null;
   switch (key) {
-    case 'name':
-      return String(player.name || '').toLowerCase();
     case 'rating':
-      return rating;
+      return v.rating;
     case 'swing':
-      return swing;
+      return v.swing;
     case 'kills':
-      return num(player.kills) * 1000 - num(player.deaths);
+      return v.kills * 1000 - v.deaths;
     case 'kdDiff':
-      return num(player.kdDiff);
+      return v.kdDiff;
     case 'adr':
-      return num(player.adr);
+      return v.adr;
     case 'kastPercent':
-      return num(player.kastPercent);
+      return v.kastPercent;
     case 'hsPercent':
-      return num(player.hsPercent);
+      return v.hsPercent;
     case 'openingDiff':
-      return num(player.openingKills) - num(player.openingDeaths) + num(player.openingKills) * 0.01;
+      return v.openingKills - v.openingDeaths + v.openingKills * 0.01;
     case 'multiKills':
-      return totalMultiKills(player);
+      return v.multiKillTotal;
     case 'clutchWins':
-      return num(player.clutchWins);
+      return v.clutchWins;
     default:
-      return rating;
+      return v.rating;
   }
 }
 
@@ -1321,15 +1441,28 @@ function sortScoreboardPlayers(list) {
   return [...list].sort((a, b) => {
     const va = getScoreboardSortValue(a, state.sortKey);
     const vb = getScoreboardSortValue(b, state.sortKey);
+    if (va === null && vb === null) {
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    }
+    if (va === null) return 1;
+    if (vb === null) return -1;
     if (typeof va === 'string' && typeof vb === 'string') {
       return va.localeCompare(vb) * mult;
     }
     if (va !== vb) return (va - vb) * mult;
+    const ra = getScoreboardView(a).rating;
+    const rb = getScoreboardView(b).rating;
+    if (ra === null && rb === null) {
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    }
+    if (ra === null) return 1;
+    if (rb === null) return -1;
+    if (rb !== ra) return rb - ra;
     return num(b.rating) - num(a.rating);
   });
 }
 
-function buildSortableHeaderHtml(columns, activeSortKey, activeSortDir, sidePrefix = '') {
+function buildSortableHeaderHtml(columns, activeSortKey, activeSortDir) {
   return `
     <tr>
       ${columns
@@ -1337,12 +1470,9 @@ function buildSortableHeaderHtml(columns, activeSortKey, activeSortDir, sidePref
           const isSorted = activeSortKey === col.key;
           const arrow = isSorted ? (activeSortDir === 'desc' ? '▼' : '▲') : '';
           const ariaSort = isSorted ? (activeSortDir === 'desc' ? 'descending' : 'ascending') : 'none';
-          let label = col.label;
-          if (sidePrefix && (col.key === 'rating' || col.key === 'swing')) {
-            label = `${sidePrefix} ${col.label}`;
-          }
+          const tipTitle = col.tipTitle || col.label;
           const tipAttr = col.tip
-            ? `data-tip-title="${esc(label)}" data-tip-body="${esc(col.tip)}"`
+            ? `data-tip-title="${esc(tipTitle)}" data-tip-body="${esc(col.tip)}"`
             : '';
           return `
             <th scope="col" aria-sort="${ariaSort}">
@@ -1352,7 +1482,7 @@ function buildSortableHeaderHtml(columns, activeSortKey, activeSortDir, sidePref
                 data-sort="${col.key}"
                 ${tipAttr}
               >
-                <span class="col-label">${esc(label)}</span>
+                <span class="col-label">${esc(col.label)}</span>
                 ${arrow ? `<span class="sort-arrow" aria-hidden="true">${arrow}</span>` : ''}
               </button>
             </th>
@@ -1390,17 +1520,21 @@ function buildTeamGroupRowHtml(teamCode, colSpan) {
 function renderScoreboard() {
   const players = state.analysis?.players || [];
   const sideLabel = state.sideFilter === 'CT' ? 'CT' : state.sideFilter === 'T' ? 'T' : '';
+  const hasAnySideStats =
+    sideLabel !== '' && players.some((p) => getScoreboardView(p).hasSideStats);
 
   dom['scoreboard-context'].textContent =
     state.sideFilter === 'ALL'
       ? 'Click any player for full Rating breakdown, aim profile & round swings'
-      : `Showing ${sideLabel}-side Rating & Round Swing splits (full-match combat columns)`;
+      : hasAnySideStats
+        ? `Showing ${sideLabel}-side stats only · Click any player for full match breakdown`
+        : `Showing ${sideLabel}-side Rating & Round Swing splits (full-match combat columns · legacy match data)`;
 
+  const headerColumns = resolveScoreboardColumns(sideLabel, hasAnySideStats);
   dom['scoreboard-thead'].innerHTML = buildSortableHeaderHtml(
-    SCOREBOARD_COLUMNS,
+    headerColumns,
     state.sortKey,
-    state.sortDir,
-    sideLabel
+    state.sortDir
   );
 
   const query = state.searchQuery.trim().toLowerCase();
@@ -1421,44 +1555,89 @@ function renderScoreboard() {
 
   const maxAbsSwing = Math.max(
     6,
-    ...players.map((p) => Math.abs(getPlayerMetricBySide(p).swing))
+    ...players.map((p) => {
+      const sw = getScoreboardView(p).swing;
+      return sw !== null ? Math.abs(sw) : 0;
+    })
   );
 
   const renderRow = (p) => {
-    const { rating, swing } = getPlayerMetricBySide(p);
-    const tier = ratingTier(rating);
-    const sCls = swingClass(swing);
-    const barPct = Math.min(50, (Math.abs(swing) / maxAbsSwing) * 50);
+    const v = getScoreboardView(p);
+    const noData = v.noData;
 
-    const kills = num(p.kills);
-    const deaths = num(p.deaths);
-    const kdRatio = deaths > 0 ? kills / deaths : kills;
-    const kdCls = statPolarityClass(kdRatio, 1.2, 0.85, 'val-strong');
+    const ratingHtml =
+      noData || v.rating === null
+        ? `<span class="rating-pill text-muted" title="${esc(`${sideLabel} side · 0 rounds`)}">—</span>`
+        : `<span class="rating-pill ${ratingTier(v.rating)}"${
+            v.hasSideStats
+              ? ` title="${esc(`${sideLabel} side · ${v.roundsPlayed} ${v.roundsPlayed === 1 ? 'round' : 'rounds'}`)}"`
+              : ''
+          }>${v.rating.toFixed(2)}</span>`;
 
-    const kdDiff = Math.round(num(p.kdDiff));
-    const kdDiffCls = kdDiff > 0 ? 'stat-pos' : kdDiff < 0 ? 'stat-neg' : 'text-muted';
+    let swingHtml;
+    if (noData || v.swing === null) {
+      swingHtml = `
+        <div class="swing-cell">
+          <span class="swing-val flat">—</span>
+          <span class="diverge-track" aria-hidden="true">
+            <span class="diverge-center"></span>
+          </span>
+        </div>
+      `;
+    } else {
+      const sCls = swingClass(v.swing);
+      const barPct = Math.min(50, (Math.abs(v.swing) / maxAbsSwing) * 50);
+      swingHtml = `
+        <div class="swing-cell">
+          <span class="swing-val ${sCls}">${fmtSigned(v.swing, 2, '%')}</span>
+          <span class="diverge-track" aria-hidden="true">
+            <span class="diverge-center"></span>
+            ${barPct > 0.4 ? `<span class="diverge-fill ${sCls === 'neg' ? 'neg' : 'pos'}" style="width:${barPct.toFixed(1)}%"></span>` : ''}
+          </span>
+        </div>
+      `;
+    }
 
-    const adr = num(p.adr);
-    const adrCls = statPolarityClass(adr, 85.0, 60.0, 'val-strong');
+    const kdCls = noData ? 'text-muted' : statPolarityClass(v.kdRatio, 1.2, 0.85, 'val-strong');
+    const kdText = noData ? '0–0' : `${v.kills}–${v.deaths}`;
 
-    const kast = num(p.kastPercent);
-    const kastCls = statPolarityClass(kast, 78.0, 60.0);
+    const kdDiffCls = noData
+      ? 'text-muted'
+      : v.kdDiff > 0
+        ? 'stat-pos'
+        : v.kdDiff < 0
+          ? 'stat-neg'
+          : 'text-muted';
+    const kdDiffText = noData ? '—' : fmtSignedInt(v.kdDiff);
 
-    const hs = num(p.hsPercent);
-    const hsCls = hs >= 55.0 ? 'stat-accent' : '';
+    const adrCls = noData || v.adr === null ? 'text-muted' : statPolarityClass(v.adr, 85.0, 60.0, 'val-strong');
+    const adrText = noData || v.adr === null ? '—' : v.adr.toFixed(1);
 
-    const fk = num(p.openingKills);
-    const fd = num(p.openingDeaths);
-    const openingCls = fk > fd ? 'stat-pos' : fk < fd ? 'stat-neg' : fk === 0 ? 'text-muted' : '';
+    const kastCls = noData || v.kastPercent === null ? 'text-muted' : statPolarityClass(v.kastPercent, 78.0, 60.0);
+    const kastText = noData || v.kastPercent === null ? '—' : `${v.kastPercent.toFixed(1)}%`;
 
-    const mk = p.multiKills || {};
-    const mkTotal = totalMultiKills(p);
-    const mkCls = mkTotal >= 4 ? 'stat-pos' : mkTotal > 0 ? 'val-strong' : 'text-muted';
+    const hsCls = noData || v.hsPercent === null ? 'text-muted' : v.hsPercent >= 55.0 ? 'stat-accent' : '';
+    const hsText = noData || v.hsPercent === null ? '—' : `${Math.round(v.hsPercent)}%`;
+
+    const openingCls = noData
+      ? 'text-muted'
+      : v.openingKills > v.openingDeaths
+        ? 'stat-pos'
+        : v.openingKills < v.openingDeaths
+          ? 'stat-neg'
+          : v.openingKills === 0
+            ? 'text-muted'
+            : '';
+    const openingText = noData ? '—' : `${v.openingKills}:${v.openingDeaths}`;
+
+    const mk = v.multiKills;
+    const mkTotal = v.multiKillTotal;
+    const mkCls = noData ? 'text-muted' : mkTotal >= 4 ? 'stat-pos' : mkTotal > 0 ? 'val-strong' : 'text-muted';
     const mkTitle = `2K: ${num(mk.k2)} · 3K: ${num(mk.k3)} · 4K: ${num(mk.k4)} · 5K: ${num(mk.k5)}`;
 
-    const cl = p.clutches || {};
-    const clWins = num(p.clutchWins);
-    const clCls = clWins > 0 ? 'stat-pos' : 'text-muted';
+    const cl = v.clutches;
+    const clWins = v.clutchWins;
+    const clCls = !noData && clWins > 0 ? 'stat-pos' : 'text-muted';
     const clTitle = `1v1: ${num(cl.v1)} · 1v2: ${num(cl.v2)} · 1v3: ${num(cl.v3)} · 1v4: ${num(cl.v4)} · 1v5: ${num(cl.v5)} (${num(cl.attempts)} attempts)`;
 
     return `
@@ -1468,26 +1647,16 @@ function renderScoreboard() {
             <span class="player-name">${esc(p.name)}</span>
           </div>
         </td>
-        <td>
-          <span class="rating-pill ${tier}">${rating.toFixed(2)}</span>
-        </td>
-        <td>
-          <div class="swing-cell">
-            <span class="swing-val ${sCls}">${fmtSigned(swing, 2, '%')}</span>
-            <span class="diverge-track" aria-hidden="true">
-              <span class="diverge-center"></span>
-              ${barPct > 0.4 ? `<span class="diverge-fill ${sCls === 'neg' ? 'neg' : 'pos'}" style="width:${barPct.toFixed(1)}%"></span>` : ''}
-            </span>
-          </div>
-        </td>
-        <td class="${kdCls}">${kills}–${deaths}</td>
-        <td class="${kdDiffCls}">${fmtSignedInt(kdDiff)}</td>
-        <td class="${adrCls}">${adr.toFixed(1)}</td>
-        <td class="${kastCls}">${kast.toFixed(1)}%</td>
-        <td class="${hsCls}">${Math.round(hs)}%</td>
-        <td class="${openingCls}">${fk}:${fd}</td>
-        <td class="${mkCls}" title="${esc(mkTitle)}">${mkTotal > 0 ? mkTotal : '—'}</td>
-        <td class="${clCls}" title="${esc(clTitle)}">${clWins > 0 ? clWins : '—'}</td>
+        <td>${ratingHtml}</td>
+        <td>${swingHtml}</td>
+        <td class="${kdCls}">${kdText}</td>
+        <td class="${kdDiffCls}">${kdDiffText}</td>
+        <td class="${adrCls}">${adrText}</td>
+        <td class="${kastCls}">${kastText}</td>
+        <td class="${hsCls}">${hsText}</td>
+        <td class="${openingCls}">${openingText}</td>
+        <td class="${mkCls}"${noData ? '' : ` title="${esc(mkTitle)}"`}>${!noData && mkTotal > 0 ? mkTotal : '—'}</td>
+        <td class="${clCls}"${noData ? '' : ` title="${esc(clTitle)}"`}>${!noData && clWins > 0 ? clWins : '—'}</td>
       </tr>
     `;
   };
@@ -2251,19 +2420,21 @@ function renderPlayerDrawer(p) {
   dom['drawer-swing-badge'].textContent = `${fmtSigned(overallSwing, 2, '%')} Swing`;
   dom['drawer-swing-badge'].className = `mono swing-val ${sCls}`;
 
-  const ctSwingCls = swingClass(p.ctRoundSwingPercent);
-  const tSwingCls = swingClass(p.tRoundSwingPercent);
+  const ctNoRounds = Boolean(p.ctStats && num(p.ctStats.roundsPlayed, 0) === 0);
+  const tNoRounds = Boolean(p.tStats && num(p.tStats.roundsPlayed, 0) === 0);
+  const ctSwingCls = ctNoRounds ? 'flat' : swingClass(p.ctRoundSwingPercent);
+  const tSwingCls = tNoRounds ? 'flat' : swingClass(p.tRoundSwingPercent);
 
   dom['drawer-splits'].innerHTML = `
     <span class="split-chip">
       <span class="side-tag ct">CT</span>
-      <span>${num(p.ctRating, overallRating).toFixed(2)}</span>
-      <span class="${ctSwingCls === 'pos' ? 'text-pos' : ctSwingCls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(p.ctRoundSwingPercent, 2, '%')}</span>
+      <span class="${ctNoRounds ? 'text-muted' : ''}">${ctNoRounds ? '—' : num(p.ctRating, overallRating).toFixed(2)}</span>
+      <span class="${ctSwingCls === 'pos' ? 'text-pos' : ctSwingCls === 'neg' ? 'text-neg' : 'text-muted'}">${ctNoRounds ? '—' : fmtSigned(p.ctRoundSwingPercent, 2, '%')}</span>
     </span>
     <span class="split-chip">
       <span class="side-tag t">T</span>
-      <span>${num(p.tRating, overallRating).toFixed(2)}</span>
-      <span class="${tSwingCls === 'pos' ? 'text-pos' : tSwingCls === 'neg' ? 'text-neg' : 'text-muted'}">${fmtSigned(p.tRoundSwingPercent, 2, '%')}</span>
+      <span class="${tNoRounds ? 'text-muted' : ''}">${tNoRounds ? '—' : num(p.tRating, overallRating).toFixed(2)}</span>
+      <span class="${tSwingCls === 'pos' ? 'text-pos' : tSwingCls === 'neg' ? 'text-neg' : 'text-muted'}">${tNoRounds ? '—' : fmtSigned(p.tRoundSwingPercent, 2, '%')}</span>
     </span>
   `;
 

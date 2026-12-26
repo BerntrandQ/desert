@@ -346,7 +346,45 @@ pub struct PlayerStats {
     pub clutch_wins: u32,
     pub ct_rating: f64,
     pub t_rating: f64,
+    /// Full CT-side statistics computed strictly over rounds played as Counter-Terrorist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_stats: Option<SidePlayerStats>,
+    /// Full T-side statistics computed strictly over rounds played as Terrorist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_stats: Option<SidePlayerStats>,
     pub round_swings: Vec<PlayerRoundSwing>,
+}
+
+/// Side-filtered (CT-only or T-only) player statistics over rounds played on that side.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidePlayerStats {
+    pub rounds_played: u32,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub flash_assists: u32,
+    pub headshots: u32,
+    pub hs_percent: f64,
+    pub damage: u32,
+    pub adr: f64,
+    pub utility_damage: u32,
+    pub enemies_flashed: u32,
+    pub kast_percent: f64,
+    pub kpr: f64,
+    pub dpr: f64,
+    pub kd_ratio: f64,
+    pub kd_diff: i32,
+    pub rating: f64,
+    pub rating_breakdown: RatingBreakdown,
+    pub round_swing_percent: f64,
+    pub opening_kills: u32,
+    pub opening_deaths: u32,
+    pub trade_kills: u32,
+    pub traded_deaths: u32,
+    pub multi_kills: MultiKills,
+    pub clutches: Clutches,
+    pub clutch_wins: u32,
 }
 
 /// Sub-ratings contributing to a player's composite rating.
@@ -578,8 +616,8 @@ pub struct PlayerAimStats {
     /// Average Time to Damage in milliseconds (spotted-to-first-damage in an engagement,
     /// with extreme outliers filtered out). `None` when no qualifying engagements occurred.
     pub avg_time_to_damage_ms: Option<f64>,
-    /// Average Time to Kill in milliseconds (first hit to fatal shot in an engagement).
-    /// `None` when the player recorded 0 firearm kills.
+    /// Average Time to Kill in milliseconds (spotted-to-fatal-kill in an engagement,
+    /// with extreme outliers filtered out). `None` when no qualifying kills occurred.
     pub avg_time_to_kill_ms: Option<f64>,
     /// Percentage of firearm shots fired while properly counter-strafed (low horizontal speed
     /// within CS2's accurate movement threshold). `None` when velocity data is unavailable.
@@ -685,6 +723,100 @@ mod tests {
                 clutch_wins: 2,
                 ct_rating: 1.48,
                 t_rating: 1.36,
+                ct_stats: Some(SidePlayerStats {
+                    rounds_played: 12,
+                    kills: 14,
+                    deaths: 7,
+                    assists: 2,
+                    flash_assists: 1,
+                    headshots: 7,
+                    hs_percent: 50.0,
+                    damage: 1320,
+                    adr: 110.0,
+                    utility_damage: 100,
+                    enemies_flashed: 5,
+                    kast_percent: 83.33,
+                    kpr: 1.17,
+                    dpr: 0.58,
+                    kd_ratio: 2.0,
+                    kd_diff: 7,
+                    rating: 1.48,
+                    rating_breakdown: RatingBreakdown {
+                        kills_rating: 1.45,
+                        damage_rating: 1.50,
+                        survival_rating: 1.30,
+                        kast_rating: 1.35,
+                        multi_kill_rating: 1.50,
+                        round_swing_rating: 1.55,
+                    },
+                    round_swing_percent: 5.2,
+                    opening_kills: 3,
+                    opening_deaths: 1,
+                    trade_kills: 2,
+                    traded_deaths: 1,
+                    multi_kills: MultiKills {
+                        k2: 2,
+                        k3: 1,
+                        k4: 0,
+                        k5: 0,
+                    },
+                    clutches: Clutches {
+                        v1: 1,
+                        v2: 0,
+                        v3: 0,
+                        v4: 0,
+                        v5: 0,
+                        attempts: 1,
+                    },
+                    clutch_wins: 1,
+                }),
+                t_stats: Some(SidePlayerStats {
+                    rounds_played: 12,
+                    kills: 11,
+                    deaths: 7,
+                    assists: 2,
+                    flash_assists: 1,
+                    headshots: 6,
+                    hs_percent: 54.55,
+                    damage: 1080,
+                    adr: 90.0,
+                    utility_damage: 80,
+                    enemies_flashed: 4,
+                    kast_percent: 75.0,
+                    kpr: 0.92,
+                    dpr: 0.58,
+                    kd_ratio: 1.57,
+                    kd_diff: 4,
+                    rating: 1.36,
+                    rating_breakdown: RatingBreakdown {
+                        kills_rating: 1.25,
+                        damage_rating: 1.30,
+                        survival_rating: 1.20,
+                        kast_rating: 1.25,
+                        multi_kill_rating: 1.40,
+                        round_swing_rating: 1.45,
+                    },
+                    round_swing_percent: 4.4,
+                    opening_kills: 2,
+                    opening_deaths: 1,
+                    trade_kills: 1,
+                    traded_deaths: 1,
+                    multi_kills: MultiKills {
+                        k2: 2,
+                        k3: 1,
+                        k4: 0,
+                        k5: 0,
+                    },
+                    clutches: Clutches {
+                        v1: 0,
+                        v2: 1,
+                        v3: 0,
+                        v4: 0,
+                        v5: 0,
+                        attempts: 2,
+                    },
+                    clutch_wins: 1,
+                }),
                 round_swings: vec![PlayerRoundSwing {
                     round: 1,
                     swing_percent: 18.5,
@@ -705,7 +837,7 @@ mod tests {
                 head_accuracy_percent: 32.3,
                 headshot_kill_percent: 52.0,
                 avg_time_to_damage_ms: Some(512.4),
-                avg_time_to_kill_ms: Some(218.5),
+                avg_time_to_kill_ms: Some(718.5),
                 counter_strafe_percent: Some(84.5),
                 first_bullet_accuracy_percent: 38.2,
                 avg_damage_per_shot: 6.9,
@@ -778,7 +910,7 @@ mod tests {
             }],
         };
 
-        let value = serde_json::to_value(&analysis).expect("serialize MatchAnalysis");
+        let mut value = serde_json::to_value(&analysis).expect("serialize MatchAnalysis");
         assert!(value["matchInfo"].get("tickrate").is_none());
         assert!(value.get("highlights").is_none());
         assert_eq!(value["matchInfo"]["teamA"]["startingSide"], "CT");
@@ -786,6 +918,9 @@ mod tests {
         assert_eq!(value["players"][0]["team"], "A");
         assert_eq!(value["players"][0]["roundSwingPercent"], 4.8);
         assert_eq!(value["players"][0]["ratingBreakdown"]["roundSwingRating"], 1.5);
+        assert_eq!(value["players"][0]["ctStats"]["roundsPlayed"], 12);
+        assert_eq!(value["players"][0]["ctStats"]["adr"], 110.0);
+        assert_eq!(value["players"][0]["tStats"]["kills"], 11);
         assert_eq!(value["aimStats"][0]["steamId"], "76561198000000001");
         assert_eq!(value["aimStats"][0]["shotsFired"], 320);
         assert_eq!(value["aimStats"][0]["shotsHit"], 96);
@@ -794,7 +929,7 @@ mod tests {
         assert_eq!(value["aimStats"][0]["headAccuracyPercent"], 32.3);
         assert_eq!(value["aimStats"][0]["headshotKillPercent"], 52.0);
         assert_eq!(value["aimStats"][0]["avgTimeToDamageMs"], 512.4);
-        assert_eq!(value["aimStats"][0]["avgTimeToKillMs"], 218.5);
+        assert_eq!(value["aimStats"][0]["avgTimeToKillMs"], 718.5);
         assert_eq!(value["aimStats"][0]["counterStrafePercent"], 84.5);
         assert_eq!(value["aimStats"][0]["firstBulletAccuracyPercent"], 38.2);
         assert_eq!(value["aimStats"][0]["avgDamagePerShot"], 6.9);
@@ -810,7 +945,16 @@ mod tests {
         assert_eq!(value["rounds"][0]["events"][0]["ctWinProbAfter"], 0.68);
 
         let roundtrip: MatchAnalysis =
-            serde_json::from_value(value).expect("deserialize MatchAnalysis");
+            serde_json::from_value(value.clone()).expect("deserialize MatchAnalysis");
         assert_eq!(roundtrip, analysis);
+
+        // Legacy stored JSON without ctStats/tStats must deserialize cleanly with None.
+        let p_obj = value["players"][0].as_object_mut().unwrap();
+        p_obj.remove("ctStats");
+        p_obj.remove("tStats");
+        let legacy: MatchAnalysis =
+            serde_json::from_value(value).expect("deserialize legacy MatchAnalysis");
+        assert!(legacy.players[0].ct_stats.is_none());
+        assert!(legacy.players[0].t_stats.is_none());
     }
 }
